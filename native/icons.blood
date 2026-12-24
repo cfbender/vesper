@@ -1,0 +1,113 @@
+namespace native
+
+@derive(std.Json) priv struct IconEntry { id: str, name: str, url: str }
+@derive(std.Json) priv struct IconCatalog { icons: Vec<IconEntry> }
+@derive(std.Json) priv struct IconReceipt { id: str, url: str }
+@derive(std.Json) priv struct IconError { error: str }
+
+priv fn icon_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, IconError { error: message.clone() })
+}
+
+priv fn valid_upload_name(name: str) -> bool {
+    name.len() == 68 && name.ends_with(".png") && std.enc.is_lower_hex(name[..64])
+}
+
+priv fn icon_catalog(dir: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let root = std.os.env("VESPER_STATIC_DIR") ?? "web/dist"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/icons/catalog.json", 2097152) ?? std.bytes.Bytes.new()
+    let catalog = std.json.decode_bytes<IconCatalog>(bytes) ?? IconCatalog { icons: [] }
+    let entries = std.sys.Fs.list(dir) ?? return icon_error(400, "Icon storage is unavailable")
+    for item in entries {
+        if item.kind is .File && valid_upload_name(item.name) {
+            catalog.icons.push(IconEntry { id: "upload:${item.name}", name: "Uploaded icon", url: "/icons/uploads/${item.name}" })
+        }
+    }
+    http.Response.json(200, catalog)
+}
+
+// A single browser FormData field. Never interpret the client filename as a path
+// or the part's declared media type as evidence of the image format.
+priv fn icon_disposition(headers: str) -> bool {
+    let found = false
+    for line in headers.split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-type:") { continue }
+        if found || !lower.starts_with("content-disposition:") { return false }
+        let disposition = line[20..].clone()
+        let fields = disposition.split(";")
+        if fields.len() < 2 || std.text.ascii_lower_str(fields[0].trim()) != "form-data" { return false }
+        for i in 1..fields.len() {
+            let field = fields[i].trim()
+            if field.starts_with("filename=\"") && field.ends_with("\"") { continue }
+            if found || (field != "name=\"file\"" && field != "name=file") { return false }
+            found = true
+        }
+        if !found { return false }
+    }
+    found
+}
+
+priv fn icon_field(content: str, body: [u8]) -> Option<[u8]> from { body } {
+    let params = content.split(";")
+    if params.len() != 2 || std.text.ascii_lower_str(params[0].trim()) != "multipart/form-data" { return .None }
+    let param = params[1].trim()
+    if !param.starts_with("boundary=") { return .None }
+    let value = param[9..]
+    let boundary = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value[1..value.len()-1].clone() } else { value.clone() }
+    if boundary.is_empty() || boundary.len() > 70 { return .None }
+    for b in std.bytes.of_str(boundary) {
+        if b < 33 || b > 126 || b == 34 { return .None }
+    }
+    let start = "--$boundary\r\n"
+    if body.len < start.len() || !std.slice.eq(body[..start.len()], std.bytes.of_str(start)) { return .None }
+    let limit = if body.len < 8192 { body.len } else { 8192u64 }
+    let sep = body.find(start.len(), limit, "\r\n\r\n")
+    if sep == limit || !icon_disposition(body[start.len()..sep].to_str() ?? return .None) { return .None }
+    let end = body.find(sep + 4, body.len, "\r\n--$boundary")
+    if end == body.len { return .None }
+    let tail = body[end + 4 + boundary.len()..]
+    if !std.slice.eq(tail, b"--") && !std.slice.eq(tail, b"--\r\n") { return .None }
+    .Some(body[sep + 4..end])
+}
+
+priv fn icon_directory() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let root = std.os.env("VESPER_DATA_DIR") ?? "data"
+    let dir = "$root/icons"
+    std.sys.Fs.make_dir_all(dir) ?? return .None
+    let info = std.sys.Fs.stat(dir) ?? return .None
+    if !(info.kind is .Dir) { return .None }
+    .Some(move dir)
+}
+
+// Only POST needs the native codec. The read routes need no FFI authority.
+priv fn upload_icon(req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Fs, std.sys.Env, IconDecoder } {
+    if !(req.head.method is .Post) { return http.Response.wrong_method("GET, POST") }
+    let off = req.body.off.to_u64()
+    let end = off + req.body.len.to_u64()
+    if end > rx.len { return http.Response.status(400) }
+    if end - off > 2097152 { return icon_error(413, "Icon upload exceeds the 2 MiB limit") }
+    let content = http.header_str_opt(req, rx, "content-type") ?? ""
+    let .Some(file) = icon_field(content, rx[off..end]) else { return icon_error(400, "Upload a single file field") }
+    let .Some(png) = normalize_icon(file) else { return icon_error(400, "Use a valid PNG, JPEG or WebP image up to 2048×2048") }
+    let filename = "${std.enc.hex_32(sha256(png))}.png"
+    let .Some(dir) = icon_directory() else { return icon_error(400, "Icon storage is unavailable") }
+    std.sys.Fs.write_atomic("$dir/$filename", png) ?? return icon_error(400, "Icon storage is not writable")
+    http.Response.json(200, IconReceipt { id: "upload:$filename", url: "/icons/uploads/$filename" })
+}
+
+priv fn icon_route(path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Fs, std.sys.Env } {
+    if path == "/api/icons" {
+        if !(req.head.method is .Get) { return http.Response.wrong_method("GET, POST") }
+        let .Some(dir) = icon_directory() else { return icon_error(400, "Icon storage is unavailable") }
+        return icon_catalog(dir)
+    }
+    if !path.starts_with("/icons/uploads/") || !valid_upload_name(path[15..]) { return icon_error(404, "Icon not found") }
+    if !(req.head.method is .Get) { return http.Response.wrong_method("GET") }
+    let name = path[15..]
+    let .Some(dir) = icon_directory() else { return icon_error(404, "Icon not found") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name", 2097152) ?? return icon_error(404, "Icon not found")
+    if bytes.len() < 8 || !std.slice.eq(bytes.view_range(0, 8), ICON_SIGNATURE) { return icon_error(404, "Icon not found") }
+    if std.enc.hex_32(sha256(bytes)) != name[..64] { return icon_error(404, "Icon not found") }
+    http.Response.bytes(200, bytes.into_vec()).with_content_type("image/png").with_header("X-Content-Type-Options", "nosniff")
+}

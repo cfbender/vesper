@@ -1,0 +1,36 @@
+namespace native
+
+priv fn slack_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn slack_payload(s: Map<str, str>, m: NotificationMessage, text: str) -> str {
+    let rich = s.contains("rich_message") && m.status != "test"
+    let summary = if rich { slack_escape(m.title) } else { slack_escape(text) }
+    if s.contains("channel_notify") { summary.push(" <!channel>") }
+    let data = "{\"text\":${std.json.encode(summary)}"
+    if rich {
+        let color = if m.status == "up" { "#2eb886" } else { "#e01e5a" }
+        data.push(",\"attachments\":[{\"color\":\"$color\",\"blocks\":[")
+        data.push("{\"type\":\"header\",\"text\":{\"type\":\"plain_text\",\"text\":${std.json.encode(m.title)}}},")
+        data.push("{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":${std.json.encode(slack_escape(m.line))}}},")
+        data.push("{\"type\":\"actions\",\"elements\":[{\"type\":\"button\",\"text\":{\"type\":\"plain_text\",\"text\":\"Open in Vesper\"},\"url\":${std.json.encode(m.link)}}]}]}]")
+    }
+    for key in ["username", "icon_emoji", "channel"] {
+        if s.lookup(key) is .Some(value) { data.push(",\"$key\":${std.json.encode(value)}") }
+    }
+    data.push("}")
+    move data
+}
+
+priv fn discord_payload(s: Map<str, str>, m: NotificationMessage) -> str {
+    let username = s.get("username") ?? "Vesper"
+    let color: u64 = if m.status == "up" { 0x00cc66 } else if m.status == "test" { 0x5865f2 } else { 0xff0000 }
+    let data = "{\"username\":${std.json.encode(username)},\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{\"color\":$color,\"title\":${std.json.encode(m.title)},\"description\":${std.json.encode(m.line)},\"url\":${std.json.encode(m.link)},\"timestamp\":${std.json.encode(m.at)}}]"
+    for key in ["avatar_url", "thread_name"] {
+        if s.lookup(key) is .Some(value) { data.push(",\"$key\":${std.json.encode(value)}") }
+    }
+    if s.contains("suppress_notifications") { data.push(",\"flags\":4096") }
+    data.push("}")
+    move data
+}

@@ -1,0 +1,157 @@
+namespace native
+
+priv fn probe_yaml(ranges: str, check: str) -> str {
+    "network: {allowed_cidrs: [$ranges]}\nmachines: {lab: {services: {api: {checks: {health: {$check}}}}}}"
+}
+
+test "probe denies special addresses even in broad networks and canonicalizes mapped addresses" {
+    provide { OpenSSL } {
+        let source = probe_yaml("0.0.0.0/0, '::/0'", "kind: tcp, host: router.home.arpa, port: 443")
+        let checks = config(source, false)?
+        let ranges = checks[0].probe.ranges
+        let denied: Vec<str> = ["0.1.2.3", "127.0.0.1", "127.8.9.10", "169.254.169.254", "169.254.1.2", "100.100.100.200",
+            "168.63.129.16", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::10.1.2.3", "fe80::1", "fec0::1",
+            "ff02::1", "fd00:ec2::254", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::1", "2002:a9fe:a9fe::1", "2001:0::1"]
+        for addr in denied { assert allowed_answers([addr.clone()], ranges, true).is_empty() }
+        assert allowed_answers(["100.101.102.103", "fd00::1"], ranges, false).len() == 2
+        let scoped = config(source.replace("0.0.0.0/0, '::/0'", "'::ffff:10.1.0.0/112', 'fd00::/120', 192.168.1.9"), false)?
+        let ips = allowed_answers(["10.1.1.2", "::ffff:10.1.1.2", "10.2.1.2", "fd00::f", "fd00::100", "192.168.1.9"], scoped[0].probe.ranges, false)
+        assert ips.len() == 3 && ips[0] == "10.1.1.2" && ips[1] == "fd00::f" && ips[2] == "192.168.1.9"
+    }
+}
+
+test "probe pins only allowed DNS answers and never treats a DNS answer as numeric loopback" {
+    provide { OpenSSL } {
+        let source = probe_yaml("10.0.0.0/8, 127.0.0.1/32", "url: 'https://lab.test/health?q=1', follow_redirects: true, headers: {Authorization: {file: token}}")
+        let checks = config(source, true)?
+        let p = checks[0].probe
+        assert p.host == "lab.test" && p.port == 443 && p.follow_redirects && p.headers.len() == 1
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set(p.host, ["127.0.0.1", "10.1.2.3", "192.168.0.2"])
+            let ips = probe_addresses(p.host, p.ranges)
+            assert ips.len() == 1 && ips[0] == "10.1.2.3"
+            std.sys.DnsTable.set(p.host, ["127.0.0.1"])
+            provide { ProbeLookup(p.host, ips) } {
+                assert http.HostLookup.resolve(p.host)?[0] == "10.1.2.3"
+                let other: Option<Vec<str>> = try http.HostLookup.resolve("other.test")
+                assert other is .None
+            }
+            assert probe_addresses(p.host, p.ranges).is_empty()
+            assert probe_addresses("127.0.0.1", p.ranges).len() == 1
+            assert probe_addresses("::ffff:127.0.0.1", p.ranges).is_empty()
+        }
+    }
+}
+
+test "probe rejects malformed hosts, literal credentials, and routing or framing headers" {
+    provide { OpenSSL } {
+        for check in ["url: 'http://user:pass@lab.test/'", "url: 'https://10.01.2.3/'", "url: 'http://lab.test:080/'",
+            "kind: tcp, host: 'host:20', port: 80", "url: 'http://lab.test/', headers: {X-Key: token}",
+            "url: 'http://lab.test/', headers: {X-Key: {env: TOKEN}, x-key: {env: OTHER}}"] {
+            let parsed: Option<Vec<Config>> = try config(probe_yaml("10.0.0.0/8", check), false)
+            assert parsed is .None
+        }
+        for name in ["Host", "connection", "Content-Length", "transfer-encoding", "TE", "Upgrade", "invalid key"] {
+            let check = "url: 'http://lab.test/', headers: {'$name': {env: TOKEN}}"
+            let parsed: Option<Vec<Config>> = try config(probe_yaml("10.0.0.0/8", check), false)
+            assert parsed is .None
+        }
+    }
+}
+
+test "probe rejects TLS downgrades and ambiguous redirects and drops secrets permanently on origin change" {
+    let url = http.parse_url("https://lab.test/a")?
+    let headers = http.ClientHeaders.new()
+    headers.append("X-Token", "test")?
+    let response = http.ClientHeaders.new()
+    assert probe_redirect(url, response, mut headers) is .None
+    for location in ["http://lab.test/", "https://user:pwd@lab.test/", "ftp://lab.test/"] {
+        response.set("Location", location)?
+        assert probe_redirect(url, response, mut headers) is .None
+    }
+    response.set("Location", "../b")?
+    assert probe_redirect(url, response, mut headers) is .Some(_)
+    assert headers.contains("X-Token")
+    response.append("Location", "/c")?
+    assert probe_redirect(url, response, mut headers) is .None
+    response.set("Location", "//lab.test:8443/b")?
+    let next = probe_redirect(url, response, mut headers) ?? fail InvalidConfig {}
+    assert headers.is_empty()
+    response.set("Location", "https://lab.test/c")?
+    assert probe_redirect(next, response, mut headers) is .Some(_)
+    assert headers.is_empty()
+}
+
+priv fn probe_reply(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    if std.sys.Poll.wait(mut poll, mut events, .Some(3000000000))? == 0 { return "" }
+    let fd = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 8192 {
+        if std.sys.Net.recv_upto(fd, mut bytes, 8192 - bytes.len())? == 0 { return "" }
+        if bytes.view_of().find(0, bytes.len(), b"\r\n\r\n") < bytes.len() { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(reply))?
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+test "probe follows a relative redirect and revalidates an out-of-policy destination over loopback" {
+    provide { OpenSSL } {
+        provide { std.sys.Host } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let source = probe_yaml("127.0.0.1/32", "url: 'http://127.0.0.1:$port/a', follow_redirects: true, body_contains: ready")
+            let checks = config(source, true)?
+            scope {
+                let task = fork { run_probe(checks[0]) }
+                let first = probe_reply(listener, "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let second = probe_reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready") ?? ""
+                let result = std.tasks.Task.join_ok(move task)
+                assert first.starts_with("GET /a ") && second.starts_with("GET /b ")
+                assert result.pass && result.code == 200
+            }
+            scope {
+                let task = fork { run_probe(checks[0]) }
+                let _ = probe_reply(listener, "HTTP/1.1 307 Redirect\r\nLocation: http://127.0.0.2:$port/\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let result = std.tasks.Task.join_ok(move task)
+                assert !result.pass && result.message == "No permitted address"
+            }
+            let tcp = config(probe_yaml("127.0.0.1/32", "kind: tcp, host: 127.0.0.1, port: $port"), true)?
+            assert run_probe(tcp[0]).pass
+        } }
+    }
+}
+
+test "probe pins IPv6 DNS and literal redirects without rewriting the HTTP authority" {
+    provide { OpenSSL } {
+        provide { std.sys.Host } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, std.sys.Dns.Memory } {
+            let local = std.sys.Ipv6Addr.parse("::1")?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v6(local, 0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let source = probe_yaml("'fd00::/64'", "url: 'http://lab.test:$port/a', follow_redirects: true")
+            let checks = config(source, false)?
+            let literal = config(source.replace("lab.test", "[fd00::1]"), false)?
+            assert literal[0].probe.host == "fd00::1"
+            std.sys.DnsTable.set("lab.test", ["::1", "fd00::2", "fd00::1"])
+            // Only the second approved peer reaches the real fixture. Neither the
+            // first peer nor any unrecognized slot or port can leave the test.
+            let peer = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("fd00::1")?, port)
+            let fixture = std.sys.SocketAddr.v6(local, port)
+            scope {
+                let task = fork { provide { ProbeNet([(peer, fixture)]) } { run_probe(checks[0]) } }
+                let first = probe_reply(listener, "HTTP/1.1 302 Found\r\nLocation: http://[fd00::1]:$port/b\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let second = probe_reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let result = std.tasks.Task.join_ok(move task)
+                assert first.contains("Host: lab.test:$port\r\n")
+                assert second.contains("Host: [fd00::1]:$port\r\n")
+                assert result.pass && result.code == 200
+            }
+        } }
+    }
+}

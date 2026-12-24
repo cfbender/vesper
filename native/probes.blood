@@ -1,0 +1,244 @@
+namespace native
+
+priv struct ProbeSettings {
+    url: str = "", host: str = "", ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0), port: u16 = 0,
+    ranges: Vec<Cidr> = [], follow_redirects: bool = false, headers: Vec<(str, str)> = [],
+}
+
+priv fn mapped_v4(ip: http.Ip) -> bool {
+    if ip is .V6 { hi, lo } { return hi == 0 && lo >> 32 == 0xffff }
+    false
+}
+
+priv fn canonical_ip(ip: http.Ip) -> http.Ip {
+    if ip is .V6 { hi: _, lo } && mapped_v4(ip) { return .V4 { addr: (lo & 0xffffffff).to_u32() } }
+    ip
+}
+
+priv fn denied_v4(addr: u32) -> bool {
+    let first = addr >> 24
+    first == 0 || first == 127 || first >= 224 || addr >> 16 == 0xa9fe ||
+        addr == 0x646464c8 || addr == 0xa83f8110 // Alibaba and Azure metadata
+}
+
+priv fn denied_v6(hi: u64, lo: u64) -> bool {
+    if hi == 0 && lo >> 32 == 0 { return true } // unspecified, loopback, IPv4-compatible
+    if hi == 0xfd000ec200000000 && lo == 0x254 { return true }
+    if hi >> 55 == 0x1fd || hi >> 56 == 0xff || hi >> 32 == 0x20010000 { return true } // link/site-local, multicast, Teredo
+    if hi >> 32 == 0x0064ff9b { // NAT64
+        return hi != 0x0064ff9b00000000 || lo >> 32 != 0 || denied_v4((lo & 0xffffffff).to_u32())
+    }
+    hi >> 48 == 0x2002 && denied_v4(((hi >> 16) & 0xffffffff).to_u32()) // 6to4
+}
+
+priv fn prefix_matches(a: u64, b: u64, bits: u64) -> bool {
+    bits == 0 || a >> (64 - bits) == b >> (64 - bits)
+}
+
+// Loopback is a literal-only development exception, never a DNS result or a mapped address.
+priv fn permitted(ip: http.Ip, ranges: Vec<Cidr>, literal: bool) -> bool {
+    match canonical_ip(ip) {
+        .V4 { addr } => {
+            if addr == 0x7f000001 && literal && ip is .V4 {
+                for r in ranges { if r.local { return true } }
+            }
+            if denied_v4(addr) { return false }
+            for r in ranges {
+                if r.ip is .V4 { addr: base } && (addr.to_u64() >> (32 - r.bits)) == (base.to_u64() >> (32 - r.bits)) { return true }
+            }
+        }
+        .V6 { hi, lo } => {
+            if denied_v6(hi, lo) { return false }
+            for r in ranges {
+                if r.ip is .V6 { hi: high, lo: low } {
+                    if r.bits <= 64 {
+                        if prefix_matches(hi, high, r.bits) { return true }
+                    } else if hi == high && prefix_matches(lo, low, r.bits - 64) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { return host[1..host.len() - 1].clone() }
+    host.clone()
+}
+
+priv fn valid_probe_host(host: str) -> bool {
+    if http.parse_ip(host).is_some() { return true }
+    if host.is_empty() || host.len() > 253 { return false }
+    let numeric = true
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for ch in label.chars() {
+            if ch >= '0' && ch <= '9' { continue }
+            if !(ch >= 'a' && ch <= 'z') && ch != '-' && ch != '_' { return false }
+            if !label.starts_with("0x") { numeric = false }
+        }
+    }
+    !numeric
+}
+
+priv fn probe_headers(d: yaml.Doc, node: yaml.NodeId) -> Vec<(str, str)> fails { InvalidConfig } {
+    let .Some(map) = d.get(node, "headers") else { return [] }
+    if !(d.kind(map) is .Map) { fail InvalidConfig {} }
+    let reserved: Vec<str> = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "te"]
+    let seen = Set.new<str>()
+    let refs: Vec<(str, str)> = []
+    for i in 0..d.pair_count(map) {
+        let key = d.at(map, i * 2) ?? fail InvalidConfig {}
+        let name = scalar(d, key)?
+        let lower = std.text.ascii_lower_str(name)
+        if name.len() > 128 || !http.is_valid_header_bytes(name, b"") || reserved.contains(lower) || !seen.insert(lower) {
+            fail InvalidConfig {}
+        }
+        refs.push((name.clone(), secret_reference(d, field(d, map, name)?)?))
+    }
+    move refs
+}
+
+priv fn parse_probe(d: yaml.Doc, node: yaml.NodeId, kind: str, ranges: Vec<Cidr>) -> ProbeSettings
+    fails { InvalidConfig, std.Malformed, std.Overflow }
+{
+    let allowed: Vec<str> = ["kind", "name", "enabled", "interval_seconds", "timeout_seconds", "stale_after_seconds", "failure_threshold", "recovery_threshold"]
+    let p = ProbeSettings { ranges: ranges.clone() }
+    if kind == "http" {
+        for k in ["url", "expected_status", "body_contains", "follow_redirects", "headers"] { allowed.push(k.clone()) }
+        p.url = scalar(d, field(d, node, "url")?)?
+        if p.url.contains("\\") || p.url.contains("#") { fail InvalidConfig {} }
+        let url = http.parse_url(p.url) ?? fail InvalidConfig {}
+        p.host = bare_host(url.host)
+        p.port = url.port
+        let start = (p.url.find("://") ?? fail InvalidConfig {}) + 3
+        let end = std.num.min<u64>(p.url.find_from("/", start) ?? p.url.len(), p.url.find_from("?", start) ?? p.url.len())
+        let authority = p.url[start..end]
+        if !authority.eq_ignore_ascii_case(url.host) && !authority.eq_ignore_ascii_case("${url.host}:${p.port}") { fail InvalidConfig {} }
+        p.follow_redirects = boolean(d, node, "follow_redirects", false)?
+        p.headers = probe_headers(d, node)?
+    } else if kind == "tcp" {
+        allowed.push("host")
+        allowed.push("port")
+        p.host = std.text.ascii_lower_str(scalar(d, field(d, node, "host")?)?)
+        p.port = number(d, node, "port", 0, 65535)?.to_u16()
+        if p.port == 0 || scalar(d, field(d, node, "port")?)? != "${p.port}" { fail InvalidConfig {} }
+    } else { fail InvalidConfig {} }
+    fields(d, node, allowed)?
+    if !valid_probe_host(p.host) { fail InvalidConfig {} }
+    if http.parse_ip(p.host) is .Some(ip) {
+        if canonical_ip(ip) is .V4 { addr } { p.ip = std.sys.Ipv4Addr.from_bits(addr) }
+    }
+    move p
+}
+
+priv fn allowed_answers(answers: Vec<str>, ranges: Vec<Cidr>, literal: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..answers.len() {
+        if i == 16 { break }
+        let .Some(ip) = http.parse_ip(answers[i]) else { continue }
+        if !permitted(ip, ranges, literal) { continue }
+        let text = match canonical_ip(ip) {
+            .V4 { addr } => std.sys.Ipv4Addr.from_bits(addr).text()
+            .V6 { .. } => answers[i].clone()
+        }
+        if !result.contains(text) { result.push(move text) }
+    }
+    move result
+}
+
+priv fn probe_addresses(host: str, ranges: Vec<Cidr>) -> Vec<str> needs { std.sys.Dns } {
+    if !valid_probe_host(host) { return [] }
+    if http.parse_ip(host).is_some() { return allowed_answers([host.clone()], ranges, true) }
+    allowed_answers(std.sys.Dns.resolve(host) ?? return [], ranges, false)
+}
+
+// The single-hop transport sees only approved addresses. The URL stays intact for Host, SNI and certificate checks.
+priv layer ProbeLookup(host: str, ips: Vec<str>): http.HostLookup {
+    fn resolve(name: str) -> Vec<str> fails { http.FetchError } {
+        if name != host { fail http.FetchError.NoAddress { host: name.clone() } }
+        ips.clone()
+    }
+}
+
+priv fn probe_failure(message: str) -> Observation {
+    Observation { code: 0, pass: false, message: message.clone() }
+}
+
+priv fn probe_tcp(p: ProbeSettings, deadline: u64) -> Observation needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let ips = probe_addresses(p.host, p.ranges)
+    if ips.is_empty() { return probe_failure("No permitted address") }
+    for ip in ips {
+        let addr = probe_socket(ip, p.port) ?? continue
+        let now = std.sys.Clock.now()
+        if now >= deadline { return probe_failure("Connection timed out") }
+        let left = deadline - now
+        let timeout = std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+        let fd = std.sys.Net.connect(addr, .Some(timeout)) ?? continue
+        std.sys.Net.close(move fd) ?? ()
+        return Observation { code: 1, pass: true, message: "Connected" }
+    }
+    probe_failure("Connection failed")
+}
+
+priv fn probe_redirect(url: http.Url, response: http.ClientHeaders, mut headers: http.ClientHeaders) -> Option<http.Url> {
+    let locations = response.get_all("Location")
+    if locations.len() != 1 { return .None }
+    let next = http.resolve_location(url, locations[0]) ?? return .None
+    if url.scheme is .Https && next.scheme is .Http { return .None }
+    // Once the chain leaves the original origin, even a return trip gets no secrets.
+    if !http.same_origin(url, next) { headers = http.ClientHeaders.new() }
+    .Some(move next)
+}
+
+priv fn run_probe(c: Config) -> Observation
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots }
+{
+    let deadline = std.sys.Clock.now() + c.timeout * 1000000000
+    let p = c.probe
+    if c.kind == "tcp" { return probe_tcp(p, deadline) }
+    let url = http.parse_url(p.url) ?? return probe_failure("Invalid URL")
+    let headers = http.ClientHeaders.new()
+    for (name, reference) in p.headers {
+        let value = read_secret(reference) ?? return probe_failure("Header secret unavailable")
+        headers.append(name, value) ?? return probe_failure("Invalid header value")
+    }
+    let extra = ""
+    for hop in 0..6 {
+        let ips = probe_addresses(bare_host(url.host), p.ranges)
+        if ips.is_empty() { return probe_failure("No permitted address") }
+        if url.scheme is .Https && !c.private_ca_file.is_empty() && extra.is_empty() {
+            extra = read_secret("file:${c.private_ca_file}") ?? return probe_failure("Private CA unavailable")
+            if !extra.contains("-----BEGIN CERTIFICATE-----") || !extra.contains("-----END CERTIFICATE-----") { return probe_failure("Invalid private CA") }
+        }
+        let request = http.ClientRequest.get(http.url_text(url))
+        request.headers = headers.clone()
+        request.max_response_bytes = c.max_bytes
+        let now = std.sys.Clock.now()
+        if now >= deadline { return probe_failure("HTTP request timed out") }
+        request.timeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: (deadline - now + 999999) / 1000000 }
+        let result = pinned_http(request, url, ips, extra)
+        if std.sys.Clock.now() >= deadline { return probe_failure("HTTP request timed out") }
+        let .Some(response) = move result else { return probe_failure("HTTP request failed") }
+        let head_size = 0u64
+        for header in response.headers.entries() {
+            head_size += header.name.len() + header.value.len() + 4
+            if head_size > 65536 { return probe_failure("HTTP headers too large") }
+        }
+        if p.follow_redirects && http.is_redirect(response.status) {
+            if hop == 5 { return probe_failure("Stopped after 5 redirects") }
+            url = probe_redirect(url, response.headers, mut headers) ?? return probe_failure("Refused redirect")
+            continue
+        }
+        let code = response.status.to_i64()
+        if response.status != c.expected {
+            return Observation { code, pass: false, message: "Expected HTTP ${c.expected}, got $code" }
+        }
+        let n = response.body.len()
+        if !c.body.is_empty() && std.bytes.find(response.body.view_of(), 0, n, std.bytes.of_str(c.body)) == n {
+            return Observation { code, pass: false, message: "HTTP $code · required text missing" }
+        }
+        return Observation { code, pass: true, message: if c.body.is_empty() { "HTTP $code" } else { "HTTP $code · text matched" } }
+    }
+    probe_failure("Too many redirects")
+}

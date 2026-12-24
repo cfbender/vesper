@@ -1,0 +1,58 @@
+namespace native
+
+test "a restart requires a new heartbeat even if the previous sample is young" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let services = group(config(single_check("kind: push, token: {env: TEST}"), false)?)
+        let beat = Observation { at: 1, code: 2, pass: true, message: "ok" }
+        let (first, _) = record(services[0], "/restart", [.Some(beat.clone())], .Scheduled, 0)?
+        assert first.health == "Healthy"
+        assert reconcile_incidents("/restart", services, true)?
+        let (stale, _) = record(services[0], "/restart", [.None], .Scheduled, 0)?
+        assert stale.health == "Stale" && !stale.open && stale.readings[0].recent.len() == 1
+        let (fresh, _) = record(services[0], "/restart", [.Some(beat)], .Scheduled, 0)?
+        assert fresh.health == "Healthy" && !fresh.open
+    }
+}
+
+test "desktop creation saves a new machine with its first service and refuses collisions" {
+    provide { OpenSSL } {
+        let source = single_check("kind: push, token: {env: TEST}")
+        let p = preferences("{\"revision\":\"v\",\"machines\":{\"lab\":{\"services\":{\"api\":{}}}}}", "")?
+        p.id = "lab/api"
+        assert preferences_request("", p).is_none()
+        p.id = "new/status"
+        p.checks = "{\"job\":{\"kind\":\"push\",\"token\":{\"env\":\"JOB\"}}}"
+        let request = preferences_request("", p) ?? fail InvalidConfig {}
+        assert request.url == "/api/machines/new"
+        let .Json { data } = request.body else { fail InvalidConfig {} }
+        let changes = editor_plan(source, false, "new", "", data, "v")?
+        assert changes.len() == 1 && changes[0].value.contains("status") && changes[0].value.contains("JOB")
+    }
+}
+
+test "desktop machine metadata changes leave the underlying service checks alone" {
+    provide { OpenSSL } {
+        let source = single_check("kind: push, token: {env: TEST}")
+        let p = preferences("{\"revision\":\"v\",\"machines\":{\"lab\":{\"host_service\":null}}}", "lab")?
+        assert p.machine && p.host_service.is_empty()
+        p.site = "west"
+        let request = preferences_request("", p) ?? fail InvalidConfig {}
+        assert request.url == "/api/machines/lab"
+        let .Json { data } = request.body else { fail InvalidConfig {} }
+        let changes = editor_plan(source, false, "lab", "", data, "v")?
+        assert changes.len() == 1 && changes[0].path == "machines/lab/site" && changes[0].value == "\"west\""
+    }
+}
+
+test "guided checks preserve overrides and references and remove obsolete fields on kind changes" {
+    let forms = check_forms(r#"{"web":{"kind":"http","url":"https://example.invalid","timeout_seconds":7,"headers":{"Authorization":{"env":"WEB"}}},"job":{"kind":"push","token":{"file":"beat"},"grace_seconds":0}}"#)?
+    let saved = form_json(forms)?
+    assert saved.contains("WEB") && saved.contains("beat") && saved.contains("grace_seconds") && !saved.contains("interval_seconds")
+    forms[0].kind = "tcp"
+    forms[0].fields.insert("host", "example.invalid")
+    forms[0].fields.insert("port", "443")
+    let changed = form_json(forms)?
+    assert changed.contains("timeout_seconds") && changed.contains("443") && !changed.contains("headers") && !changed.contains("url")
+    forms[1].id = "web"
+    assert (try form_json(forms)) is .Err(_)
+}

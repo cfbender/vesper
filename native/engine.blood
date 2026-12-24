@@ -1,0 +1,207 @@
+namespace native
+
+@derive(Copy, Eq) priv enum Action { Scheduled, Recheck, Silence, Until(i64), Resume, Acknowledge, Unacknowledge, Heartbeat(u64, bool, i64, u64) }
+priv enum Job { Probe(Work), Resize(u64) }
+priv struct Work { index: u64, due: Vec<u64>, action: Action, service: Service, background_delivery: bool }
+priv struct Update { index: u64, sample: Option<Snapshot> }
+priv struct Observation { code: i64, pass: bool, message: str, ms: i64 = 0, at: i64 = 0, nanos: i64 = 0 }
+
+priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16) -> Option<Snapshot>
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client } {
+    let observations: Vec<Option<Observation>> = []
+    let due = job.due.clone()
+    for i in 0..service.checks.len() {
+        let c = service.checks[i]
+        let started = std.sys.Clock.now()
+        if c.paused || !c.enabled {
+            due[i] = std.u64.MAX
+            observations.push(.None)
+        } else if c.kind == "push" {
+            observations.push(heartbeat_observation(c, job.action, mut due[i]))
+        } else if job.action == .Recheck || (job.action == .Scheduled && started >= due[i]) {
+            let o = run_probe(c)
+            let finished = std.sys.Clock.now()
+            let wall = std.sys.Clock.wall().ns
+            o.at = wall / 1000000000
+            o.nanos = wall % 1000000000
+            o.ms = ((finished - started + 999999) / 1000000).to_i64()
+            due[i] = finished + c.interval * 1000000000
+            observations.push(.Some(move o))
+        } else { observations.push(.None) }
+    }
+    // Resolve once outside the database lock. The destination we mark must be
+    // exactly the one used for transport, even if a secret rotates mid-flight.
+    let current = service.clone()
+    let n = service.checks[0].channels
+    if smtp == 0 && job.background_delivery {
+        current.checks[0].channels.channels = []
+    } else if smtp == 0 && service.checks[0].notifications && n.enabled {
+        current.checks[0].channels.channels = []
+        for channel in n.channels {
+            let .Some(values) = resolve_notification(channel) else { continue }
+            current.checks[0].channels.channels.push(NotificationChannel { id: channel.id.clone(), kind: channel.kind.clone(), values: move values })
+        }
+    }
+    let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut path: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+        try record(current, path, observations, job.action, smtp)
+    })
+    let .Some((s, pending)) = move saved else { return .None }
+    s.due = move due
+    if pending is .Some(alerts) {
+        let success = true
+        for alert in alerts {
+            let at = stamp(std.sys.Clock.wall().ns / 1000000000)
+            let verdict: DeliveryResult = if smtp != 0 {
+                let result: Option<()> = try send_alert(smtp, service.id, alert.event, at)
+                if result is .Some(_) { .Accepted } else { .Transient }
+            } else {
+                let m = NotificationMessage { id: service.id.clone(), title: "Vesper: ${alert.event}", line: "${service.id}: ${alert.event} at $at",
+                    link: "${n.dashboard}/incidents/${alert.outage}", incident: alert.outage, status: if alert.event == "Recovered" { "up" } else { "down" }, at: move at }
+                deliver_notification(n, current.checks[0].channels.channels[alert.index], m)
+            }
+            let now = std.sys.Clock.wall().ns / 1000000000
+            let logged = std.sync.Shared.with_mutex<str, Option<bool>>(store, |mut path: str| -> Option<bool> { try save_alert(path, smtp, alert, verdict, now, n.revision) })
+            let .Some(accepted) = logged else { return .None }
+            if !accepted { success = false }
+        }
+        s.mail = delivery_status(smtp, success)
+    }
+    if !job.background_delivery && smtp == 0 && service.checks[0].notifications && current.checks[0].channels.channels.len() < n.channels.len() { s.mail = "Delivery failed" }
+    .Some(move s)
+}
+
+priv fn worker(count: u64, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>) -> u64
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client, std.tasks.Tasks } {
+    if count > 1 {
+        return provide { std.sys.Env.Snapshot } {
+            scope {
+                let half = fork { worker(count / 2, store, smtp, jobs, results) }
+                let next = worker(count - count / 2, store, smtp, jobs, results)
+                let _ = std.tasks.Task.join_ok(move half)
+                next
+            }
+        }
+    }
+    loop {
+        let next = jobs.recv() ?? return 0
+        if next is .Resize(size) { return size }
+        let .Probe(job) = move next else { return 0 }
+        let sample = probe(job.service, job, store, smtp)
+        let _ = results.send(Update { index: job.index, sample: move sample })
+    }
+}
+
+priv fn receive(mut app: Dashboard, move update: Update) -> bool needs { std.sys.Stdio } {
+    let i = update.index
+    let .Some(sample) = move update.sample else {
+        std.sys.Stdio.eprintln("Could not persist ${app.configs[i].id}")
+        return false
+    }
+    app.samples[i] = move sample
+    app.busy[i] = false
+    true
+}
+
+priv fn check_once(mut app: Dashboard, results: std.sync.Channel<Update>) -> u8 needs { std.sys.Stdio } {
+    for i in 0..app.configs.len() {
+        let update = results.recv() ?? return 1
+        if !receive(mut app, move update) { return 1 }
+    }
+    for i in 0..app.configs.len() {
+        let s = app.samples[i]
+        let service = app.configs[i]
+        let summary = "${service.id} ${s.health}"
+        let details = ""
+        for j in 0..service.checks.len() {
+            let c = service.checks[j]
+            let r = s.readings[j]
+            if r.health != "Paused" {
+                summary = match c.kind {
+                    "http" => "$summary HTTP=${r.code}"
+                    "push" => "$summary PUSH=${r.health}"
+                    _ => "$summary TCP=${r.code == 1}"
+                }
+            }
+            details = "$details  ${c.key} ${r.health} ${r.message}\n"
+        }
+        if (try std.sys.Stdio.write_out("$summary ${s.mail} ${s.time}\n$details")) is .Err(_) { return 1 }
+    }
+    0
+}
+
+priv fn dispatch(mut app: Dashboard, configs: Vec<Service>, jobs: std.sync.Channel<Job>, draining: bool, background_delivery: bool) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = false
+    for i in 0..app.configs.len() {
+        if app.busy[i] { continue }
+        let ready = !app.actions[i].is_empty()
+        if !draining && configs[i].checks[0].channels.enabled && now >= app.next_delivery[i] { ready = true }
+        if !draining { for deadline in app.samples[i].due { if now >= deadline { ready = true; break } } }
+        if ready {
+            let action = if app.actions[i].is_empty() { Action.Scheduled } else { app.actions[i][0] }
+            if jobs.try_send(.Probe(Work { index: i, due: app.samples[i].due.clone(), action, service: configs[i].clone(), background_delivery })) is .Err(_) { break }
+            if !app.actions[i].is_empty() { let _ = app.actions[i].remove(0) ?? Action.Scheduled }
+            app.next_delivery[i] = now + 5000000000
+            app.busy[i] = true
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn monitor(mut app: Dashboard, configs: Vec<Service>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    loop {
+        if results.recv_timeout(100000000) is .Ok(update) {
+            let i = update.index
+            if !receive(mut app, move update) { return 1 }
+            let s = app.samples[i]
+            if (try std.sys.Stdio.write_out("${s.time} ${app.configs[i].id} ${s.health} ${s.mail}\n")) is .Err(_) { return 1 }
+        }
+        let _ = dispatch(mut app, configs, jobs, false, false)
+    }
+}
+
+priv fn dashboard(configs: Vec<Service>) -> Dashboard {
+    let app = Dashboard { configs: [], samples: [], busy: [], actions: [] }
+    for i in 0..configs.len() {
+        app.configs.push(service_view(configs[i]))
+        let s = Snapshot {}
+        for j in 0..configs[i].checks.len() { s.readings.push(Reading {}); s.due.push(0) }
+        app.samples.push(move s)
+        app.busy.push(false)
+        app.next_delivery.push(0)
+        app.actions.push([])
+    }
+    move app
+}
+
+priv fn run(configs: Vec<Service>, path: str, smtp: u16, mode: str, port: u16, filename: str, source: str, local: bool, listener: Listener) -> u8 needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ui.WindowHost, IconDecoder } {
+    let workers = if mode == "daemon" { configs[0].checks[0].concurrency } else { std.num.min<u64>(configs.len(), configs[0].checks[0].concurrency) }
+    let capacity = std.num.max<u64>(configs.len(), workers)
+    let jobs = std.sync.Channel.new<Job>(capacity)
+    let results = std.sync.Channel.new<Update>(capacity + workers)
+    let store = std.sync.Shared.new_mutex<str>(path.clone())
+    let app = dashboard(configs)
+    if mode != "daemon" { let _ = dispatch(mut app, configs, jobs, false, false) }
+    let code = provide { std.sys.Env.Snapshot } { scope {
+        let pool = fork {
+            let size = workers
+            while size > 0 { size = worker(size, store, smtp, jobs, results) }
+        }
+        let exit = match mode {
+            "watch" => watch(move app, configs, jobs, results)
+            "monitor" => monitor(mut app, configs, jobs, results)
+            "daemon" => daemon(move app, configs, store, port, jobs, results, filename, source, local, listener, smtp) ?? { std.sys.Stdio.eprintln("HTTP server failed on port $port"); 1u8 }
+            _ => check_once(mut app, results)
+        }
+        while jobs.try_recv() is .Ok(_) {}
+        jobs.close()
+        results.close()
+        std.tasks.Task.join_ok(move pool)
+        exit
+    } }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    std.sync.Shared.release_mutex(move store)
+    code
+}

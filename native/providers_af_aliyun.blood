@@ -1,0 +1,158 @@
+namespace native
+
+// RPC v1 signs the sorted RFC 3986 query, then encodes the signature as one more form field.
+priv fn af_aliyun_form(method: str, params: Map<str, str>, secret: str) -> Option<str> needs { OpenSSL } {
+    let keys = params.keys()
+    keys.sort()
+    let query = ""
+    for key in keys {
+        if !query.is_empty() { query.push("&") }
+        let value = params.get(key) ?? ""
+        query.push("${af_path(key)}=${af_path(value)}")
+    }
+    let input = "$method&%2F&${af_path(query)}"
+    let digest = hmac1(std.bytes.of_str("$secret&"), std.bytes.of_str(input)) ?? return .None
+    query.push("&Signature=${form_value(std.enc.base64_str(digest, .Standard))}")
+    .Some(move query)
+}
+
+priv fn af_aliyun_address(core: str) -> Option<str> {
+    if core.contains("://") { return .Some("[URL]") }
+    let host = core.split("/")[0].clone()
+    let v6 = host.split("]")[0].clone()
+    while v6.starts_with("[") { v6 = v6[1..].clone() }
+    if v6.contains(":") && http.parse_ip(v6).is_some() { return .Some("[IP]") }
+    let port = host.rfind(":") ?? host.len()
+    if port < host.len() {
+        for i in port + 1..host.len() {
+            if !std.text.is_ascii_digit(host.byte(i)) { return .None }
+        }
+        host = host[..port].clone()
+    }
+    let labels = host.split(".")
+    if labels.len() < 2 { return .None }
+    let ipv4 = labels.len() == 4
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+        if label.len() > 3 { ipv4 = false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 { return .None }
+            if !std.text.is_ascii_digit(b) { ipv4 = false }
+        }
+    }
+    if ipv4 { return .Some("[IP]") }
+    let tld = labels[labels.len() - 1]
+    if tld.len() < 2 { return .None }
+    for i in 0..tld.len() { if !std.text.is_ascii_alpha(tld.byte(i)) { return .None } }
+    .Some("[Domain]")
+}
+
+priv fn af_aliyun_scrub(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for word in line.split(" ") {
+            let start = 0u64
+            let end = word.len()
+            while start < end && !std.text.is_ascii_alnum(word.byte(start)) && word.byte(start) != 91 { start += 1 }
+            while end > start {
+                let b = word.byte(end - 1)
+                if std.text.is_ascii_alnum(b) || b == 93 || b == 47 { break }
+                end -= 1
+            }
+            if af_aliyun_address(word[start..end]) is .Some(replacement) {
+                words.push("${word[..start]}$replacement${word[end..]}")
+            } else { words.push(word.clone()) }
+        }
+        lines.push(std.text.join(words, " "))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn aliyun_sms(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest>
+    needs { OpenSSL, std.sys.Clock, std.sys.Random } {
+    let secret = s.get("access_key_secret") ?? return .None
+    let phones = notification_items(s.get("phone_numbers") ?? return .None)
+    if phones.is_empty() { return .None }
+    let event = std.time.parse_rfc3339(m.at) ?? return .None
+    let time = std.time.format_rfc3339(event)[..19].clone().replace("T", " ")
+    let status = if m.status == "up" { "UP" } else if m.status == "test" { "TEST" } else { "DOWN" }
+    let template = "{\"name\":${std.json.encode(af_truncate(m.title, 35))},\"status\":\"$status\",\"time\":\"$time\""
+    if s.lookup("optional_parameters") is .Some("true") {
+        template.push(",\"msg\":${std.json.encode(af_aliyun_scrub(m.line))}")
+    }
+    template.push("}")
+
+    // Retries retain the event time but must use a new nonce and current UTC signing time.
+    let nonce = std.sys.Random.bytes(16) ?? return .None
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let params = Map.new<str, str>()
+    params.insert("AccessKeyId", s.get("access_key_id") ?? return .None)
+    params.insert("Action", "SendSms")
+    params.insert("Format", "JSON")
+    params.insert("PhoneNumbers", std.text.join(phones, ","))
+    params.insert("SignName", s.get("sign_name") ?? return .None)
+    params.insert("SignatureMethod", "HMAC-SHA1")
+    params.insert("SignatureNonce", std.enc.hex_str(nonce.view_of()))
+    params.insert("SignatureVersion", "1.0")
+    params.insert("TemplateCode", s.get("template_code") ?? return .None)
+    params.insert("TemplateParam", move template)
+    params.insert("Timestamp", "${now[..19]}Z")
+    params.insert("Version", "2017-05-25")
+    .Some(provider_form("https://dysmsapi.aliyuncs.com/", af_aliyun_form("POST", params, secret) ?? return .None))
+}
+
+test "Aliyun RPC signing matches the documented GET example" {
+    provide { OpenSSL } {
+        let params = Map.new<str, str>()
+        params.insert("Version", "2017-05-25")
+        params.insert("Timestamp", "2017-07-12T02:42:19Z")
+        params.insert("TemplateParam", "{\"customer\":\"test\"}")
+        params.insert("TemplateCode", "SMS_71390007")
+        params.insert("SignatureVersion", "1.0")
+        params.insert("SignatureNonce", "45e25e9b-0a6f-4070-8c85-2956eda1b466")
+        params.insert("SignatureMethod", "HMAC-SHA1")
+        params.insert("SignName", "阿里云短信测试专用")
+        params.insert("RegionId", "cn-hangzhou")
+        params.insert("PhoneNumbers", "15300000001")
+        params.insert("OutId", "123")
+        params.insert("Format", "XML")
+        params.insert("Action", "SendSms")
+        params.insert("AccessKeyId", "testId")
+        assert (af_aliyun_form("GET", params, "testSecret") ?? "").ends_with("&Signature=zJDF%2BLrzhj%2FThnlvIToysFRq6t4%3D")
+    }
+}
+
+test "Aliyun template scrubbing keeps punctuation and ordinary service identifiers" {
+    assert af_aliyun_scrub("DOWN Web (web.example.com) at 10.0.0.1:8080, see https://x.io/a") == "DOWN Web ([Domain]) at [IP], see [URL]"
+    assert af_aliyun_scrub("DOWN Web (jelly/web) since 11:58") == "DOWN Web (jelly/web) since 11:58"
+    assert af_aliyun_scrub("v6 [2001:db8::1]:443 ok.") == "v6 [IP] ok."
+}
+
+test "Aliyun signs at dispatch but renders the original event time" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "web", title: "Recovered", line: "web.example.com up", link: "", status: "up", at: "2026-01-01T00:00:00Z" }
+        let s = Map.new<str, str>()
+        s.insert("access_key_id", "testId")
+        s.insert("access_key_secret", "testSecret")
+        s.insert("sign_name", "Vesper")
+        s.insert("template_code", "SMS_123")
+        s.insert("phone_numbers", "123, 456")
+        s.insert("optional_parameters", "true")
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let request = aliyun_sms(s, m) ?? http.ClientRequest.post("")
+            assert request.url == "https://dysmsapi.aliyuncs.com/"
+            if request.body is .Text { data } {
+                let fields = http.Form.parse(data)
+                let now = std.time.format_rfc3339(std.sys.Clock.wall())
+                assert (http.Form.get_cloned(fields, "Timestamp") ?? "") == "${now[..19]}Z"
+                assert (http.Form.get_cloned(fields, "SignatureNonce") ?? "").len() == 32
+                assert http.Form.get_cloned(fields, "PhoneNumbers") is .Some("123,456")
+                let template = http.Form.get_cloned(fields, "TemplateParam") ?? ""
+                assert template.contains("2026-01-01 00:00:00") && template.contains("[Domain] up")
+                assert !data.contains("testSecret")
+            } else { assert false }
+        }
+    }
+}

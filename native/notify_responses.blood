@@ -1,0 +1,190 @@
+namespace native
+
+// Response bodies can contain credentials. Only the verdict and retry period
+// leave this module, never API descriptions, URLs or raw response data.
+priv fn response_code(json: std.json.Cursor, key: str) -> str {
+    let value = json.field(key) ?? return ""
+    if (try value.as_i64()) is .Ok(n) { return "$n" }
+    if (try value.as_bool()) is .Ok(b) { return if b { "true" } else { "false" } }
+    value.as_str() ?? ""
+}
+
+priv fn response_present(json: std.json.Cursor, key: str) -> bool {
+    (json.opt_field(key) ?? .None).is_some()
+}
+
+priv fn response_accept(ok: bool) -> DeliveryResult { if ok { .Accepted } else { .Rejected } }
+
+priv fn status_in_array(mut items: std.json.Cursor, expected: str) -> bool {
+    while (items.next_elem() ?? .None) is .Some(item) {
+        if response_code(item, "status") == expected { return true }
+    }
+    false
+}
+
+priv fn notification_success(kind: str, s: Map<str, str>, response: http.ClientResponse, json: std.json.Cursor) -> DeliveryResult {
+    let code = response_code(json, "code")
+    match kind {
+        "kook" | "serverchan" | "wpush" => response_accept(code == "0")
+        "spugpush" => response_accept(code == "200")
+        "wxpusher" => response_accept(code == "1000")
+        "smsir" => response_accept(response_code(json, "status") == "1")
+        "ooredoo" => response_accept(response_code(json, "response_code") == "0")
+        "milky" => response_accept(response_code(json, "retcode") == "0")
+        "promosms" => response_accept(response_code(json.field("response") ?? return .Rejected, "status") == "0")
+        "splunk" => response_accept(response_code(json, "result") == "success")
+        "techulus_push" => response_accept(response_code(json, "success") == "true")
+        "smspartner" | "teltonika" | "yzj" | "serwersms" => {
+            if (try json.field("success")) is .Ok(success) && (success.as_bool() ?? false) { return .Accepted }
+            if kind == "serwersms" && (try json.field("error")).is_err() { return .Transient }
+            .Rejected
+        }
+        "vkteams" => response_accept((json.field("ok") ?? return .Rejected).as_bool() ?? false)
+        "aliyun_sms" => response_accept(response_code(json, "Code") == "OK")
+        "feishu" => response_accept(code == "0" || (code.is_empty() && response_code(json, "StatusCode") == "0"))
+        "dingding" | "wecom" => {
+            let value = response_code(json, "errcode")
+            if (kind == "dingding" && value == "130101") || (kind == "wecom" && value == "45009") { return .RetryAfter(60) }
+            if value == "-1" { return .Transient }
+            response_accept(value == "0")
+        }
+        "onebot" => {
+            let status = response_code(json, "status")
+            response_accept(status == "ok" || status == "async")
+        }
+        "onechat" => response_accept(response_code(json, "status") != "fail")
+        "sms_gateway" => if response_code(json, "status") == "failed" { .Transient } else { .Accepted }
+        "sms_planet" => {
+            if response_present(json, "messageId") { return .Accepted }
+            if response_present(json, "errorMsg") { return .Rejected }
+            .Transient
+        }
+        "smsc" => match response_code(json, "error_code") {
+            "" => if response_present(json, "id") { .Accepted } else { .Transient }
+            "4" => .Transient
+            "9" => .RetryAfter(60)
+            _ => .Rejected
+        }
+        "indigo" => response_accept(!response_present(json, "error") && !response_present(json, "validationErrors"))
+        "flashduty" => response_accept(!response_present(json, "error"))
+        "signalgrid" => {
+            if code == "429" { return .RetryAfter(notification_delay(response, 30)) }
+            if code.starts_with("5") { return .Transient }
+            response_accept(code == "200" || code.is_empty())
+        }
+        "pushplus" => match code {
+            "900" => .RetryAfter(3600)
+            "500" | "" => .Transient
+            _ => response_accept(code == "200")
+        }
+        "pushdeer" => {
+            if code != "0" || (try json.field("error")).is_ok() { return .Rejected }
+            let content = json.field("content") ?? return .Rejected
+            let results = content.field("result") ?? return .Rejected
+            let first = (results.next_elem() ?? .None) ?? return .Rejected
+            if (try first.as_str()) is .Ok(raw) {
+                let nested = std.json.Cursor.new(std.bytes.of_str(raw))
+                if response_code(nested, "success") == "ok" { return .Accepted }
+            } else if response_code(first, "success") == "ok" { return .Accepted }
+            .Transient
+        }
+        "vk" => {
+            if response_present(json, "response") { return .Accepted }
+            let error = json.field("error") ?? return .Transient
+            match response_code(error, "error_code") {
+                "6" => .RetryAfter(1)
+                "9" => .RetryAfter(60)
+                "1" | "10" | "" => .Transient
+                _ => .Rejected
+            }
+        }
+        "sevenio" => {
+            let success = response_code(json, "success")
+            if success.is_empty() { success = (response.text() ?? "").trim() }
+            if success == "600" || success == "700" { return .Transient }
+            response_accept(success == "100")
+        }
+        "cellsynt" | "egosms" | "smsmanager" | "smseagle" => {
+            if kind == "smseagle" && s.lookup("api_version") != .Some("v1") {
+                let items = std.json.Cursor.new(response.body.view_of())
+                return response_accept(status_in_array(mut items, "queued"))
+            }
+            let text = (response.text() ?? "").trim()
+            if text.starts_with("OK") { return .Accepted }
+            if kind == "cellsynt" && !text.starts_with("Error:") { return .Transient }
+            .Rejected
+        }
+        "bearsms" => {
+            if response_code(json, "status") == "ERR" || !response_code(json, "error_string").is_empty() { return .Rejected }
+            let items = json.field("data") ?? return .Rejected
+            response_accept(status_in_array(mut items, "OK"))
+        }
+        "clicksend_sms" => {
+            let data = json.field("data") ?? return .Transient
+            let items = data.field("messages") ?? return .Transient
+            let item = (items.next_elem() ?? .None) ?? return .Transient
+            match response_code(item, "status") {
+                "SUCCESS" => .Accepted
+                "THROTTLED" => .RetryAfter(30)
+                "" => .Transient
+                _ => .Rejected
+            }
+        }
+        "amootsms" => {
+            let status = response_code(json, "Status")
+            if !status.is_empty() && status != "Success" { return .Rejected }
+            if s.contains("use_pattern") {
+                if !(response.text() ?? "").trim().starts_with("{") { return .Transient }
+                return .Accepted
+            }
+            let items = json.field("Data") ?? return .Transient
+            let sent = false
+            while (items.next_elem() ?? return .Transient) is .Some(item) {
+                let value = response_code(item, "Status")
+                if value != "1" && value != "Success" { return .Rejected }
+                sent = true
+            }
+            if sent { .Accepted } else { .Transient }
+        }
+        _ => .Accepted
+    }
+}
+
+priv fn notification_delay(response: http.ClientResponse, fallback: u64) -> u64 {
+    std.num.max(1u64, std.num.parse_u64(response.header("Retry-After") ?? "") ?? fallback)
+}
+
+priv fn notification_verdict(kind: str, s: Map<str, str>, response: http.ClientResponse) -> DeliveryResult {
+    let json = std.json.Cursor.new(response.body.view_of())
+    let status = response.status
+    if kind == "telegram" || kind == "bale" {
+        let bale = kind == "bale"
+        if (status == 200 || (bale && response.is_ok())) && (try json.field("ok")) is .Ok(ok) && (ok.as_bool() ?? false) { return .Accepted }
+        let code = std.num.parse_u64(response_code(json, "error_code")) ?? status.to_u64()
+        if status == 429 || code == 429 || (bale && (status == 420 || code == 420)) {
+            let delay = notification_delay(response, 30)
+            if (try json.field("parameters")) is .Ok(params) { delay = std.num.parse_u64(response_code(params, "retry_after")) ?? delay }
+            return .RetryAfter(std.num.max(1u64, delay))
+        }
+        if code == 400 || code == 401 || code == 403 || code == 404 || (bale && code >= 400 && code < 500 && code != 408) { return .Rejected }
+        return .Transient
+    }
+    if kind == "matrix" && status == 429 && response.header("Retry-After").is_none() {
+        let ms = std.num.parse_u64(response_code(json, "retry_after_ms")) ?? 30000u64
+        return .RetryAfter(if ms == 0 { 1u64 } else { (ms - 1) / 1000 + 1 })
+    }
+    if kind == "google_sheets" && (status == 302 || status == 303) {
+        return response_accept((response.text() ?? "").contains("script.googleusercontent.com"))
+    }
+    if kind == "apprise" && status == 424 { return .Transient }
+    if kind == "freemobile" && status == 402 { return .RetryAfter(notification_delay(response, 60)) }
+    if kind == "feishu" && (response_code(json, "code") == "11232" || response_code(json, "StatusCode") == "11232") { return .RetryAfter(notification_delay(response, 60)) }
+    if kind == "aliyun_sms" {
+        let code = response_code(json, "Code")
+        if code.contains("LIMIT_CONTROL") || code.starts_with("Throttling") { return .RetryAfter(notification_delay(response, 60)) }
+    }
+    if response.is_ok() { return notification_success(kind, s, response, json) }
+    if status == 429 { return .RetryAfter(notification_delay(response, 30)) }
+    if status >= 400 && status < 500 && status != 408 { return .Rejected }
+    .Transient
+}

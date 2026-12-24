@@ -1,0 +1,343 @@
+namespace native
+
+priv struct Dashboard {
+    configs: Vec<ServiceView>, samples: Vec<Snapshot>, busy: Vec<bool>, actions: Vec<Vec<Action>>,
+    next_delivery: Vec<u64> = [],
+    writable: bool = false, editing: Option<Preferences> = .None, command: Option<ClientCommand> = .None, loading: bool = false,
+    offline: bool = false, error_until: i64 = 0,
+    overview: bool = false, page: u64 = 0,
+    remote: bool = false, report: Option<Report> = .None, tab: u64 = 0, offset: u64 = 0, notice: str = "", confirm_channel: str = "",
+    selected: u64 = 0, check: u64 = 0, changes: bool = false, now: i64 = 0,
+}
+priv enum Msg { Quit, Select(u64), Check(u64), Toggle, Run(Action), Overview(u64), Settings(bool), Cancel, Edit(u64, str), Submit(bool), Reports, Browse(u64, u64), Back, SendTest(str), Machine, Icons, Upload, Search(str), File(str), IconPage(u64), Form(FormAction) }
+
+priv fn color(health: str) -> u32 {
+    match health { "Healthy" => 0xa5dbbb, "Down" => 0xff897f, _ => 0xffce87 }
+}
+
+priv fn label(size: f32, face: u8, rgb: u32) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(ui.Color.from_rgb(rgb, 1.0)) }
+}
+
+priv fn check_card(mut v: ui.View<Msg>, c: CheckView, r: Reading, i: u64, selected: bool) {
+    let surface = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x32232e, 1.0)), radius: 14.0, pad: ui.Insets.all(13.0),
+        hover_bg: .Some(ui.Color.from_rgb(0x452c39, 1.0)), border_w: if selected { 1.0 } else { 0.0 }, border: .Some(ui.Color.from_rgb(0xd67e98, 1.0)) })
+    v.col(c.key, ui.Box { style: surface, gap: 5.0 }) { mut v =>
+        v.on_click(Msg.Check(i))
+        v.text("type", "${c.name}   /   ${r.health}", v.style(label(13.0, ui.FACE_BOLD, color(r.health))))
+        v.text("result", r.message, v.style(label(16.0, ui.FACE_SEMIBOLD, 0xfff2e9)))
+        v.text("target", c.target, v.style(label(13.0, ui.FACE_MONO, 0xd2c0c8)))
+    }
+}
+
+priv fn history(mut v: ui.View<Msg>, s: Reading, name: str) {
+    let peak = 1i64
+    let passed = 0u64
+    for i in 0..s.recent.len() {
+        if s.recent[i] { passed += 1 }
+        peak = std.num.max<i64>(peak, s.latency[i])
+    }
+    let hint = v.style(label(14.0, ui.FACE_REGULAR, 0xcab5c0))
+    v.row("stats", ui.Box { align: .Center }) { mut v =>
+        v.text("title", "$name latency", v.style(label(18.0, ui.FACE_SEMIBOLD, 0xfff2e9)))
+        v.spacer("space", .Fill, .Hug)
+        if !s.latency.is_empty() {
+            v.text("values", "${s.latency[0]} ms latest    /    $peak ms peak    /    $passed of ${s.recent.len()} rounds passed", hint)
+        }
+    }
+    v.row("latency", ui.Box { gap: 4.0, h: .fixed(60.0), align: .End }) { mut v =>
+        for i in 0..40 {
+            let ms = if 39 - i < s.latency.len() { s.latency[39 - i] } else { -1i64 }
+            let height = if ms < 0 { 2.0f32 } else { 5.0f32 + 55.0f32 * ms.to_f32() / peak.to_f32() }
+            let bar = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.from_rgb(if ms < 0 { 0x44333d } else { 0xd697b2 }, 1.0)) })
+            v.rect("ms$i", ui.Box { h: .fixed(height), style: bar })
+        }
+    }
+}
+
+priv fn overview(mut v: ui.View<Msg>, app: Dashboard) {
+    let hint = v.style(label(14.0, ui.FACE_REGULAR, 0xcab5c0))
+    let start = app.page * 6
+    let end = std.num.min<u64>(start + 6, app.configs.len())
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x32232e, 1.0)), radius: 12.0, pad: ui.Insets.all(14.0), hover_bg: .Some(ui.Color.from_rgb(0x52303f, 1.0)) })
+    v.row("overview", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.text("heading", "All services", v.style(label(25.0, ui.FACE_BOLD, 0xfff2e9)))
+        v.spacer("gap", .Fill, .Hug)
+        if start > 0 { v.button("prev", "‹", Msg.Overview(app.page - 1)) }
+        v.text("page", "${start + 1}–$end of ${app.configs.len()}", hint)
+        if end < app.configs.len() { v.button("next", "›", Msg.Overview(app.page + 1)) }
+    }
+    for i in start..end {
+        let c = app.configs[i]
+        let s = app.samples[i]
+        let passing = 0u64
+        for j in 0..s.readings.len() { if s.readings[j].health == "Healthy" { passing += 1 } }
+        v.row(c.id, ui.Box { style: card, gap: 12.0, align: .Center, h: .fixed(71.0) }) { mut v =>
+            v.on_click(Msg.Select(i))
+            v.col("service", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("name", c.service, v.style(label(17.0, ui.FACE_BOLD, 0xfff2e9)))
+                v.text("host", c.machine, hint)
+            }
+            if s.open { v.text("incident", if s.acknowledged { "Acknowledged" } else { "Open incident" }, hint) }
+            if s.silence > app.now { v.text("muted", "Muted", hint) }
+            if maintenance(c.checks[0].windows, app.now) { v.text("maintenance", "Maintenance", hint) }
+            v.text("checks", "$passing/${s.readings.len()} healthy", hint)
+            v.text("status", "●  ${s.health}  ›", v.style(label(16.0, ui.FACE_SEMIBOLD, color(s.health))))
+        }
+    }
+}
+
+impl ui.App<Msg> for Dashboard {
+    fn draw(app: Dashboard, mut v: ui.View<Msg>) {
+        let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1d141d, 1.0)), pad: ui.Insets.all(32.0) })
+        let hint = v.style(label(14.0, ui.FACE_REGULAR, 0xcab5c0))
+        let accent = v.style(label(16.0, ui.FACE_BOLD, 0xff9fb3))
+        if app.configs.is_empty() {
+            v.col("waiting", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+                v.text("name", "VESPER", accent)
+                v.text("status", if app.offline { "Daemon unavailable. Retrying…" } else { "Connecting to daemon…" }, hint)
+            }
+            return
+        }
+        let s = app.samples[app.selected]
+        let c = app.configs[app.selected]
+        let count = app.configs.len()
+        let healthy = 0u64
+        let incidents = 0u64
+        for i in 0..count {
+            if app.samples[i].health == "Healthy" { healthy += 1 }
+            if app.samples[i].open { incidents += 1 }
+        }
+        let pending = s.health == "Pending"
+        let quiet = s.silence > app.now
+        let check = c.checks[app.check]
+        let r = s.readings[app.check]
+        let action = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.from_rgb(0x52303f, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x703b50, 1.0)), ..label(14.0, ui.FACE_SEMIBOLD, 0xffc2ce) })
+        let prev = (app.selected + count - 1) % count
+        let next = (app.selected + 1) % count
+        v.col("root", ui.Box { style: root, h: .Fill, gap: 12.0 }) { mut v =>
+            if app.report is .Some(report) {
+                draw_report(mut v, app, report, action, hint, accent)
+                return
+            }
+            if app.editing is .Some(p) {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Cancel)
+                draw_preferences(mut v, p, action, hint, accent)
+                return
+            }
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+            v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Select(prev))
+            v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Select(next))
+            v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("name", "VESPER", accent)
+                if app.offline { v.text("offline", "Offline · last known results · retrying…", accent) }
+                else if app.error_until > app.now { v.text("error", "Could not confirm action", accent) }
+                else { v.text("total", "$healthy of $count healthy    /    Open incidents: $incidents", hint) }
+                v.spacer("space", .Fill, .Hug)
+                if app.overview && app.writable && !app.offline { v.button_box("add", "New service", .fixed(120.0), .fixed(36.0), action, Msg.Settings(true)) }
+                v.button_box("all", if app.overview { "Details" } else { "Overview" }, .fixed(94.0), .fixed(36.0), action, if app.overview { Msg.Select(app.selected) } else { Msg.Overview(app.selected / 6) })
+                if !app.overview {
+                    v.text("time", if r.at == 0 { "No sample" } else { "${stamp(r.at)[11..19]} UTC" }, hint)
+                    if !app.offline && s.health != "Paused" {
+                        v.button_box("refresh", if app.busy[app.selected] || app.actions[app.selected].contains(.Recheck) { "Checking…" } else { "Check now" }, .fixed(108.0), .fixed(36.0), action, Msg.Run(.Recheck))
+                    }
+                }
+            }
+            if app.overview { overview(mut v, app); return }
+            if count > 1 {
+                v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
+                    let start = app.selected / 3 * 3
+                    if count > 3 { v.button("prev", "‹", Msg.Select(prev)) }
+                    for i in start..std.num.min<u64>(start + 3, count) {
+                        let selected = i == app.selected
+                        let style = v.style(ui.Style {
+                            pad: ui.Insets.all(10.0),
+                            bg: .Some(ui.Color.from_rgb(if selected { 0x52303f } else { 0x30232c }, 1.0)),
+                            hover_bg: .Some(ui.Color.from_rgb(0x63364a, 1.0)), radius: 10.0,
+                            border_w: if selected { 1.0 } else { 0.0 }, border: .Some(ui.Color.from_rgb(0xd67e98, 1.0)),
+                            ..label(13.0, ui.FACE_SEMIBOLD, color(app.samples[i].health))
+                        })
+                        v.button_box("tab$i", "●  ${app.configs[i].machine} / ${app.configs[i].service}", .Fill, .fixed(44.0), style, Msg.Select(i))
+                    }
+                    if count > 3 { v.button("next", "›", Msg.Select(next)) }
+                }
+            }
+            v.row("service", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                v.text("name", c.service, v.style(label(32.0, ui.FACE_BOLD, 0xfff2e9)))
+                v.text("machine", c.machine, hint)
+                if maintenance(check.windows, app.now) { v.text("maintenance", "Maintenance", accent) }
+                v.spacer("space", .Fill, .Hug)
+                if app.remote && !app.offline { v.button_box("reports", "Reports", .fixed(84.0), .fixed(34.0), action, Msg.Reports) }
+                if app.writable && !app.offline { v.button_box("edit", if app.loading { "…" } else { "Edit" }, .fixed(64.0), .fixed(34.0), action, Msg.Settings(false)) }
+                v.text("status", "●  ${s.health}", v.style(label(20.0, ui.FACE_SEMIBOLD, color(s.health))))
+            }
+            v.row("checks", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                let start = app.check / 2 * 2
+                let n = c.checks.len()
+                if n > 2 { v.button("prev", "‹", Msg.Check((app.check + n - 1) % n)) }
+                for j in start..std.num.min<u64>(start + 2, n) {
+                    check_card(mut v, c.checks[j], s.readings[j], j, j == app.check)
+                }
+                if n > 2 { v.button("next", "›", Msg.Check((app.check + 1) % n)) }
+            }
+            if check.kind == "push" {
+                v.text("heartbeat", "Heartbeat history", accent)
+                v.text("last", if r.at == 0 { "Waiting for first heartbeat" } else { "Last received: ${stamp(r.at)}" }, hint)
+            } else { history(mut v, r, check.name) }
+            v.row("timeline", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..40 {
+                    let rgb: u32 = if 39 - i >= r.recent.len() { 0x44333d } else if r.recent[39 - i] { 0x90c7aa } else { 0xff897f }
+                    let bar = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+                    v.rect("round$i", ui.Box { h: .fixed(23.0), style: bar })
+                }
+            }
+            v.row("uptime", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.text("heading", "Uptime", accent)
+                let labels: Vec<str> = ["1h", "24h", "7d", "30d", "365d"]
+                for i in 0..r.uptime.len() {
+                    v.text("period$i", labels[i], hint)
+                    v.text("value$i", r.uptime[i], v.style(label(14.0, ui.FACE_SEMIBOLD, 0xfff2e9)))
+                }
+            }
+            v.row("summary", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.button_box("history", if app.changes { "State changes  ▾" } else { "Incidents  ▾" }, .fixed(158.0), .fixed(34.0), action, Msg.Toggle)
+                if !app.offline && s.open { v.button_box("ack", if s.acknowledged { "Undo ack" } else { "Acknowledge" }, .fixed(133.0), .fixed(34.0), action, Msg.Run(if s.acknowledged { .Unacknowledge } else { .Acknowledge })) }
+                v.spacer("space", .Fill, .Hug)
+                v.text("mail", if quiet { "Muted until ${stamp(s.silence)[11..16]} UTC" } else { s.mail }, if s.mail == "SMTP failed" || quiet { accent } else { hint })
+                if !app.offline { v.button_box("silence", if quiet { "Unmute" } else { "Silence 1h" }, .fixed(108.0), .fixed(34.0), action, Msg.Run(if quiet { .Resume } else { .Silence })) }
+            }
+            let lines = if app.changes { r.changes.clone() } else { s.events.clone() }
+            if lines.is_empty() { v.text("empty", if pending { "Loading history…" } else if app.changes { "No state changes recorded" } else { "No incidents recorded" }, hint) }
+            for i in 0..lines.len() {
+                v.text("event$i", lines[i], v.style(label(13.0, ui.FACE_MONO, 0xe0cdd5)))
+            }
+            v.spacer("gap", .Fill, .Fill)
+            if check.kind == "push" { v.text("policy", "POST /api/heartbeat/${check.key}", hint) }
+            else { v.text("policy", "${check.interval} s interval    /    ${check.timeout} s timeout    /    ${check.failures} failures to open    /    ${check.recoveries} passes to recover", hint) }
+        }
+    }
+
+    fn on(mut app: Dashboard, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Quit => cmds.quit()
+            .Reports => {
+                if !app.loading {
+                    app.command = .Some(.Report(app.configs[app.selected].checks[app.check].key.clone()))
+                    app.loading = true
+                    app.tab = 0; app.offset = 0; app.notice = ""; app.confirm_channel = ""
+                }
+            }
+            .Back => { if !app.loading { app.report = .None } }
+            .Browse(tab, offset) => {
+                if !app.loading { app.tab = tab; app.offset = offset; app.confirm_channel = ""; app.notice = "" }
+            }
+            .SendTest(id) => {
+                if app.loading || app.offline { return }
+                if app.confirm_channel == id {
+                    app.command = .Some(.SendTest(id.clone()))
+                    app.loading = true; app.confirm_channel = ""; app.notice = "Sending…"
+                } else { app.confirm_channel = id.clone(); app.notice = "Confirm to send a real notification to $id." }
+            }
+            .Settings(create) => {
+                if !app.loading {
+                    app.command = .Some(.Load(if create { "" } else { app.configs[app.selected].id.clone() }))
+                    app.loading = true
+                }
+            }
+            .Form(_) | .Machine | .Icons | .Upload | .Search(_) | .File(_) | .IconPage(_) | .Cancel | .Edit(_, _) | .Submit(_) => {
+                let .Some(p) = app.editing else { return }
+                if p.busy { return }
+                let draft = p.clone()
+                if msg is .Form(action) { edit_checks(mut draft, action) }
+                else if msg is .Cancel && !p.forms.is_empty() { draft.forms = []; draft.note = "" }
+                else if msg is .Machine {
+                    if p.dirty || p.machine || p.creating { return }
+                    app.command = .Some(.Load(p.id.split("/")[0].clone()))
+                    app.editing = .None; app.loading = true; return
+                } else if msg is .Icons || msg is .Upload {
+                    draft.busy = true; draft.confirm = false; draft.note = ""
+                    app.command = if msg is .Icons { .Some(.Icons(draft.clone())) } else { .Some(.Upload(draft.clone())) }
+                } else if msg is .Search(query) { draft.search = query.clone(); draft.offset = 0 }
+                else if msg is .File(path) { draft.file = path.clone() }
+                else if msg is .IconPage(offset) { draft.offset = offset }
+                else if msg is .Cancel && p.picker { draft.picker = false; draft.note = "" }
+                else if msg is .Cancel {
+                    if !draft.dirty || draft.confirm { app.editing = .None; return }
+                    draft.confirm = true
+                    draft.note = "Discard unsaved changes? Choose Discard changes to confirm."
+                } else if msg is .Submit(test_only) {
+                    app.command = if test_only { .Some(.Test(draft.clone())) } else { .Some(.Save(draft.clone())) }
+                    draft.busy = true
+                    draft.confirm = false
+                } else if msg is .Edit(i, value) {
+                    draft.dirty = true
+                    draft.confirm = false
+                    draft.note = ""
+                    match i {
+                        0 => draft.name = value.clone(), 1 => draft.description = value.clone(),
+                        2 => { if p.machine { draft.site = value.clone() } else { draft.icon = value.clone(); draft.picker = false } }
+                        3 => { if p.machine { draft.host_service = value.clone() } else { draft.depends = value.clone() } }
+                        4 => draft.windows = value.clone(), 5 => draft.checks = value.clone(),
+                        6 => draft.paused = !draft.paused, 7 => draft.notifications = !draft.notifications, _ => draft.id = value.clone()
+                    }
+                }
+                app.editing = .Some(move draft)
+            }
+            .Select(i) => { app.selected = i; app.check = 0; app.overview = false }
+            .Overview(i) => { app.page = i; app.overview = true }
+            .Check(i) => app.check = i
+            .Toggle => app.changes = !app.changes
+            .Run(action) => {
+                if (!app.busy[app.selected] || action != .Recheck) && !app.actions[app.selected].contains(action) {
+                    app.actions[app.selected].push(action)
+                }
+            }
+        }
+    }
+}
+
+priv fn watch(move app: Dashboard, configs: Vec<Service>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>) -> u8 needs { std.sys.Host, ui.WindowHost } {
+    let window = ui.Window.open(760.0, 650.0, "Vesper", .Dark, .Standard {})
+    if !window.is_open() { std.sys.Stdio.eprintln("Could not open native window"); return 2 }
+    defer window.close()
+    let scene = ui.Scene.new<Msg>(760.0, 650.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    loop {
+        while results.try_recv() is .Ok(update) {
+            if !receive(mut app, move update) { return 1 }
+            scene.pending = .Rebuild(.Msg)
+        }
+        if dispatch(mut app, configs, jobs, false, false) { scene.pending = .Rebuild(.Msg) }
+        if !frame(mut app, mut scene, mut window, mut events) { break }
+    }
+    0
+}
+
+priv fn frame(mut app: Dashboard, mut scene: ui.Scene<Msg>, mut window: ui.Window, mut events: buf<ui.engine.HostEvent>) -> bool needs { std.sys.Host, ui.WindowHost } {
+    if refresh_time(mut app) { scene.pending = .Rebuild(.Msg) }
+    let kind = scene.step_host(app, mut window)
+    if !(kind is .Idle) { let _ = window.present(mut scene, kind, scene.wants_frame()) }
+    let input = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 16)
+    window.poll_inputs(100, mut input, mut scene, mut app, ui.OutlineText { advance: 8.5 })
+}
+
+priv fn refresh_time(mut app: Dashboard) -> bool needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns / 1000000000
+    let changed = false
+    for i in 0..app.configs.len() {
+        let windows = app.configs[i].checks[0].windows
+        if app.now != wall && maintenance(windows, app.now) != maintenance(windows, wall) { changed = true }
+        if app.samples[i].silence > app.now && app.samples[i].silence <= wall { changed = true }
+        for j in 0..app.samples[i].readings.len() {
+            let r = app.samples[i].readings[j]
+            if app.configs[i].checks[j].kind != "push" && r.at > 0 && r.health != "Stale" && r.health != "Paused" && wall > r.at + app.configs[i].checks[j].stale.to_i64() {
+                app.samples[i].readings[j].health = "Stale"
+                app.samples[i].health = service_health(app.samples[i].readings, app.samples[i].open)
+                changed = true
+            }
+        }
+    }
+    app.now = wall
+    changed
+}

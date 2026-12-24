@@ -1,0 +1,44 @@
+namespace native
+
+priv const ICON_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+priv shareable extern service IconDecoder {
+    fn thumbnail(file: [u8], mut rgba: [u8]) -> u32 = "vesper_icon_thumbnail"
+}
+
+priv fn icon_chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
+    out.push_u32_be(data.len.to_u32())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out[start..])
+    out.push_u32_be(crc)
+}
+
+// Only raw RGBA pixels cross back from the decoder. Re-encode from scratch to
+// discard input metadata, animation, profiles and any executable content.
+priv fn normalize_icon(file: [u8]) -> Option<Vec<u8>> needs { IconDecoder } {
+    if file.len < 12 || file.len > 2097152 { return .None }
+    let capacity = 256u64 * 256 * 4
+    let rgba = std.bytes.Bytes.zeroed(capacity)
+    let dims = IconDecoder.thumbnail(file, mut rgba.slice_mut(0, capacity))
+    let width = dims >> 16
+    let height = dims & 65535
+    if width == 0 || height == 0 || width > 256 || height > 256 { return .None }
+    let stride = width.to_u64() * 4
+    let pixels: Vec<u8> = []
+    for y in 0..height.to_u64() {
+        pixels.push(0)
+        pixels.push_bytes(rgba.view_range(y * stride, (y + 1) * stride))
+    }
+    let header: Vec<u8> = []
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push_bytes(b"\x08\x06\x00\x00\x00")
+    let out: Vec<u8> = []
+    out.push_bytes(ICON_SIGNATURE)
+    icon_chunk(mut out, "IHDR", header)
+    icon_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(pixels))
+    icon_chunk(mut out, "IEND", b"")
+    .Some(move out)
+}

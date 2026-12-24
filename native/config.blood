@@ -1,0 +1,243 @@
+namespace native
+
+priv struct Config {
+    probe: ProbeSettings = ProbeSettings {}, channels: Notifications = Notifications {},
+    id: str, key: str, machine: str, service: str, name: str, kind: str,
+    url: str, ip: std.sys.Ipv4Addr, port: u16, expected: u16, body: str,
+    interval: u64, timeout: u64, stale: u64, failures: i64, recoveries: i64,
+    enabled: bool, paused: bool, notifications: bool, max_bytes: u64, windows: Vec<Window>,
+    token: str = "", grace: u64 = 0, position: u64 = 0, direct: Vec<str> = [], depends: Vec<str> = [],
+    concurrency: u64 = 16, private_ca_file: str = "", site: str = "", description: str = "", machine_description: str = "", icon: str = "server",
+}
+
+@derive(Copy) priv struct InvalidConfig {}
+
+@derive(Copy, std.Json) priv struct Window { start: i64, end: i64, weekly: bool }
+
+priv fn maintenance(windows: Vec<Window>, now: i64) -> bool {
+    for w in windows {
+        if now < w.start { continue }
+        if now < w.end || (w.weekly && (now - w.start) % 604800 < w.end - w.start) { return true }
+    }
+    false
+}
+
+priv fn windows_for(d: yaml.Doc, service: yaml.NodeId) -> Vec<Window> fails { InvalidConfig, std.Malformed } {
+    let .Some(list) = d.get(service, "maintenance") else { return [] }
+    if !(d.kind(list) is .Seq) { fail InvalidConfig {} }
+    let windows: Vec<Window> = []
+    for i in 0..d.child_count(list) {
+        let .Some(w) = d.at(list, i) else { fail InvalidConfig {} }
+        fields(d, w, ["start", "end", "repeat_weekly"])?
+        let start = std.time.parse_rfc3339(scalar(d, field(d, w, "start")?)?)?.ns / 1000000000
+        let end = std.time.parse_rfc3339(scalar(d, field(d, w, "end")?)?)?.ns / 1000000000
+        let weekly = boolean(d, w, "repeat_weekly", false)?
+        if end <= start || (weekly && end - start > 604800) { fail InvalidConfig {} }
+        windows.push(Window { start, end, weekly })
+    }
+    move windows
+}
+
+priv fn field(d: yaml.Doc, parent: yaml.NodeId, key: str) -> yaml.NodeId fails { InvalidConfig } {
+    let .Some(node) = d.get(parent, key) else { fail InvalidConfig {} }
+    node
+}
+
+priv fn scalar(d: yaml.Doc, node: yaml.NodeId) -> str fails { InvalidConfig } {
+    let .Some(value) = d.as_str(node) else { fail InvalidConfig {} }
+    if d.is_null(node) { fail InvalidConfig {} }
+    value
+}
+
+priv fn optional_text(d: yaml.Doc, parent: yaml.NodeId, key: str, fallback: str) -> str fails { InvalidConfig } {
+    let .Some(node) = d.get(parent, key) else { return fallback.clone() }
+    scalar(d, node)?
+}
+
+priv fn boolean(d: yaml.Doc, parent: yaml.NodeId, key: str, fallback: bool) -> bool fails { InvalidConfig } {
+    let .Some(node) = d.get(parent, key) else { return fallback }
+    let .Some(value) = d.as_bool(node) else { fail InvalidConfig {} }
+    value
+}
+
+priv fn number(d: yaml.Doc, parent: yaml.NodeId, key: str, fallback: u64, max: u64) -> u64 fails { InvalidConfig } {
+    let .Some(node) = d.get(parent, key) else { return fallback }
+    let .Some(value) = d.as_u64(node) else { fail InvalidConfig {} }
+    if value == 0 || value > max { fail InvalidConfig {} }
+    value
+}
+
+priv fn fields(d: yaml.Doc, map: yaml.NodeId, allowed: Vec<str>) fails { InvalidConfig } {
+    if !(d.kind(map) is .Map) { fail InvalidConfig {} }
+    for i in 0..d.pair_count(map) {
+        let .Some(key) = d.at(map, i * 2) else { fail InvalidConfig {} }
+        if !allowed.contains(scalar(d, key)?) { fail InvalidConfig {} }
+    }
+}
+
+priv fn identifier(value: str, icon: bool) fails { InvalidConfig } {
+    if value.is_empty() || value.len() > 200 || (!icon && (value.len() > 80 || value == "_index")) { fail InvalidConfig {} }
+    for ch in value.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' { continue }
+        if !icon || (ch != '.' && ch != ':') { fail InvalidConfig {} }
+    }
+}
+
+// Preserve YAML order, rejecting IDs which would collide on case-insensitive filesystems.
+priv fn entries(d: yaml.Doc, parent: yaml.NodeId, key: str) -> Vec<(str, yaml.NodeId)> fails { InvalidConfig } {
+    let map = field(d, parent, key)?
+    if !(d.kind(map) is .Map) || (key != "services" && d.pair_count(map) == 0) { fail InvalidConfig {} }
+    let seen = Set.new<str>()
+    let result: Vec<(str, yaml.NodeId)> = []
+    for i in 0..d.pair_count(map) {
+        let .Some(node) = d.at(map, i * 2) else { fail InvalidConfig {} }
+        let id = scalar(d, node)?
+        identifier(id, false)?
+        if !seen.insert(std.text.ascii_lower_str(id)) { fail InvalidConfig {} }
+        let .Some(value) = d.at(map, i * 2 + 1) else { fail InvalidConfig {} }
+        result.push((id, value))
+    }
+    move result
+}
+
+priv fn metadata(d: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { InvalidConfig } {
+    let value = optional_text(d, node, key, "")?
+    let long = key == "description"
+    if value.len() > 4000 || (!long && value.len() > 200) { fail InvalidConfig {} }
+    for ch in value.chars() {
+        if long && (ch == '\n' || ch == '\t') { continue }
+        if ch < 32 || (ch >= 127 && ch <= 159) { fail InvalidConfig {} }
+    }
+    value
+}
+
+priv fn display_name(d: yaml.Doc, node: yaml.NodeId, id: str) -> str fails { InvalidConfig } {
+    let name = metadata(d, node, "name")?.trim()
+    if name.is_empty() { return id.clone() }
+    let count = 0u64
+    for end in 0..name.len() {
+        if !name.is_char_boundary(end) { continue }
+        if count == 80 { return "${name[0..end]}…" }
+        count += 1
+    }
+    name
+}
+
+@derive(Copy) priv struct Policy {
+    interval: u64 = 30, timeout: u64 = 5, stale: u64 = 90, failures: u64 = 3, recoveries: u64 = 2,
+}
+
+priv fn policy(d: yaml.Doc, node: yaml.NodeId, base: Policy) -> Policy fails { InvalidConfig } {
+    let interval = number(d, node, "interval_seconds", base.interval, 604800)?
+    let timeout = number(d, node, "timeout_seconds", base.timeout, 300)?
+    let stale = number(d, node, "stale_after_seconds", base.stale, 4294967295)?
+    if timeout > interval || stale < interval { fail InvalidConfig {} }
+    Policy { interval, timeout, stale,
+        failures: number(d, node, "failure_threshold", base.failures, 100)?,
+        recoveries: number(d, node, "recovery_threshold", base.recoveries, 100)? }
+}
+
+@derive(Copy) priv struct Cidr { ip: http.Ip, bits: u64, local: bool = false }
+
+priv fn cidrs(d: yaml.Doc, network: yaml.NodeId, local: bool) -> Vec<Cidr> fails { InvalidConfig, std.Malformed, std.Overflow } {
+    let nodes = field(d, network, "allowed_cidrs")?
+    if !(d.kind(nodes) is .Seq) { fail InvalidConfig {} }
+    let ranges: Vec<Cidr> = []
+    for i in 0..d.child_count(nodes) {
+        let .Some(node) = d.at(nodes, i) else { fail InvalidConfig {} }
+        let entry = scalar(d, node)?.trim()
+        let parts = entry.split("/")
+        if parts.is_empty() || parts.len() > 2 { fail InvalidConfig {} }
+        let ip = http.parse_ip(parts[0]) ?? fail InvalidConfig {}
+        let width = if ip is .V4 { 32u64 } else { 128u64 }
+        let bits = if parts.len() == 2 { std.num.parse_u64(parts[1])? } else { width }
+        if bits > width || (parts.len() == 2 && parts[1] != "$bits") { fail InvalidConfig {} }
+        if bits >= 96 && mapped_v4(ip) { ip = canonical_ip(ip); bits -= 96 }
+        let loopback = local && entry == "127.0.0.1/32"
+        if ip is .V4 { addr } && addr >> 24 == 127 && !loopback { fail InvalidConfig {} }
+        ranges.push(Cidr { ip, bits, local: loopback })
+    }
+    move ranges
+}
+
+priv fn config(source: str, local: bool) -> Vec<Config> needs { OpenSSL } fails { InvalidConfig, yaml.Error, std.Malformed, std.Overflow } {
+    let checks = parse_checks(source, local)?
+    for c in checks {
+        if http.parse_ip(c.probe.host) is .Some(ip) && !permitted(ip, c.probe.ranges, true) { fail InvalidConfig {} }
+    }
+    move checks
+}
+
+priv fn parse_checks(source: str, local: bool) -> Vec<Config> needs { OpenSSL } fails { InvalidConfig, yaml.Error, std.Malformed, std.Overflow } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    let d = yaml.parse_with(source, options)?
+    let .Some(root) = d.root_id() else { fail InvalidConfig {} }
+    fields(d, root, ["machines", "network", "defaults", "telegram", "notifications"])?
+    let channels = parse_notifications(d, root)?
+    channels.revision = revision(source)
+    let defaults = Policy {}
+    if d.get(root, "defaults") is .Some(node) {
+        fields(d, node, ["interval_seconds", "timeout_seconds", "stale_after_seconds", "failure_threshold", "recovery_threshold"])?
+        defaults = policy(d, node, defaults)?
+    }
+    let ranges: Vec<Cidr> = []
+    let max_bytes = 1048576u64
+    let concurrency = 16u64
+    let private_ca_file = ""
+    if d.get(root, "network") is .Some(network) {
+        fields(d, network, ["allowed_cidrs", "max_response_bytes", "max_concurrent", "private_ca_file"])?
+        if d.get(network, "allowed_cidrs").is_some() { ranges = cidrs(d, network, local)? }
+        max_bytes = number(d, network, "max_response_bytes", 1048576, 67108864)?
+        concurrency = number(d, network, "max_concurrent", 16, 256)?
+        if d.get(network, "private_ca_file") is .Some(ca) {
+            private_ca_file = scalar(d, ca)?
+            if !valid_secret_name(private_ca_file, true) { fail InvalidConfig {} }
+        }
+    }
+    let result: Vec<Config> = []
+    for (mid, m) in entries(d, root, "machines")? {
+        fields(d, m, ["name", "site", "description", "host_service", "services"])?
+        if d.get(m, "host_service") is .Some(host) {
+            let _ = field(d, field(d, m, "services")?, scalar(d, host)?)?
+        }
+        let machine = display_name(d, m, mid)?
+        let site = metadata(d, m, "site")?
+        let machine_description = metadata(d, m, "description")?
+        for (sid, s) in entries(d, m, "services")? {
+            fields(d, s, ["name", "icon", "description", "paused", "notifications", "checks", "maintenance", "depends_on"])?
+            let direct = dependencies(d, s)?
+            let windows = windows_for(d, s)?
+            let id = "$mid/$sid"
+            let service = display_name(d, s, sid)?
+            let description = metadata(d, s, "description")?
+            let icon = optional_text(d, s, "icon", "server")?
+            identifier(icon, true)?
+            let paused = boolean(d, s, "paused", false)?
+            let notifications = boolean(d, s, "notifications", true)?
+            let position = 0u64
+            for (cid, c) in entries(d, s, "checks")? {
+                let kind = optional_text(d, c, "kind", "http")?
+                let push = kind == "push"
+                let (token, cadence, grace) = if push { push_settings(d, c)? } else { ("", 0u64, 0u64) }
+                let probe = if push { ProbeSettings {} } else { parse_probe(d, c, kind, ranges)? }
+                let name = display_name(d, c, cid)?
+                let enabled = boolean(d, c, "enabled", true)?
+                let expected = number(d, c, "expected_status", 200, 599)?
+                let body = optional_text(d, c, "body_contains", "")?
+                if expected < 100 || body.len() > 1024 || (body.is_empty() && d.get(c, "body_contains").is_some()) { fail InvalidConfig {} }
+                let p = if push { Policy { interval: cadence, failures: 1, recoveries: 1, stale: cadence + grace } } else { policy(d, c, defaults)? }
+                result.push(Config { id: id.clone(), key: "$id/$cid", machine: machine.clone(), service: service.clone(),
+                    token, grace, position, direct: direct.clone(), concurrency, private_ca_file: private_ca_file.clone(),
+                    site: site.clone(), description: description.clone(), machine_description: machine_description.clone(), icon: icon.clone(),
+                    name, kind, url: probe.url.clone(), ip: probe.ip, port: probe.port, probe: move probe, channels: channels.clone(), windows: windows.clone(),
+                    expected: expected.to_u16(), body, interval: p.interval, timeout: p.timeout, stale: p.stale,
+                    failures: p.failures.to_i64(), recoveries: p.recoveries.to_i64(), enabled, paused, notifications, max_bytes })
+                position += 1
+            }
+        }
+    }
+    if result.is_empty() { fail InvalidConfig {} }
+    resolve_dependencies(mut result)?
+    move result
+}

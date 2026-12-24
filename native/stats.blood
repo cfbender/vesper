@@ -1,0 +1,127 @@
+namespace native
+
+// Run once inside the same transaction as schema creation. Aggregate the old
+// unbounded sample history before trimming it, including sparse state changes.
+priv fn init_stats(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    if !db.query("SELECT name FROM sqlite_master WHERE name='sample_hours'")?.is_empty() { return }
+    let _ = db.exec("""
+        CREATE TABLE sample_hours(target TEXT, hour INTEGER, passes INTEGER, failures INTEGER,
+            latency_count INTEGER, latency_sum INTEGER, latency_min INTEGER, latency_max INTEGER,
+            PRIMARY KEY(target,hour));
+        CREATE TABLE check_events(id INTEGER PRIMARY KEY, target TEXT, at INTEGER, health TEXT, message TEXT, code INTEGER);
+        CREATE INDEX check_events_target ON check_events(target,id);
+        INSERT INTO sample_hours SELECT target, at/3600*3600, sum(pass), sum(1-pass),
+            count(latency), coalesce(sum(latency),0), min(latency), max(latency)
+            FROM (SELECT target, at, pass, CASE WHEN pass AND code<>2 THEN ms END AS latency FROM samples WHERE code<>-3)
+            GROUP BY target, at/3600*3600;
+        INSERT INTO check_events SELECT id,target,at,health,message,code FROM samples WHERE changed=1;
+        """)?
+    let targets = db.query("SELECT target,max(hour) FROM sample_hours GROUP BY target")?
+    for i in 0..targets.len() {
+        let key = string_cell(targets, i, 0)?
+        trim_samples(mut db, key, integer(targets, i, 1)?)?
+        trim_events(mut db, key)?
+    }
+}
+
+priv fn trim_samples(mut db: bsqlite.Database, key: str, hour: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(hour - 400*86400)]
+    let _ = db.exec_params("DELETE FROM sample_hours WHERE target=? AND hour<?", args.view_of())?
+    let target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let _ = db.exec_params("DELETE FROM samples WHERE target=?1 AND id <= (SELECT id FROM samples WHERE target=?1 ORDER BY id DESC LIMIT 1 OFFSET 500)", target.view_of())?
+}
+
+priv fn trim_events(mut db: bsqlite.Database, key: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let _ = db.exec_params("DELETE FROM check_events WHERE target=?1 AND id <= (SELECT id FROM check_events WHERE target=?1 ORDER BY id DESC LIMIT 1 OFFSET 200)", target.view_of())?
+}
+
+priv fn check_event(mut db: bsqlite.Database, key: str, o: Observation, health: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(o.at), bsqlite.OwnedVal.text(health), bsqlite.OwnedVal.text(o.message), .Int(o.code)]
+    let _ = db.exec_params("INSERT INTO check_events VALUES(NULL,?,?,?,?,?)", args.view_of())?
+    trim_events(mut db, key)?
+}
+
+priv fn rollup(mut db: bsqlite.Database, key: str, o: Observation, timed: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hour = o.at / 3600 * 3600
+    let latency: bsqlite.OwnedVal = if timed { .Int(o.ms) } else { .Null }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(hour), .Int(flag(o.pass)), move latency]
+    let _ = db.exec_params("""
+        INSERT INTO sample_hours VALUES(?1,?2,?3,1-?3,?4 IS NOT NULL,coalesce(?4,0),?4,?4)
+        ON CONFLICT(target,hour) DO UPDATE SET
+            passes=passes+excluded.passes, failures=failures+excluded.failures,
+            latency_count=latency_count+excluded.latency_count, latency_sum=latency_sum+excluded.latency_sum,
+            latency_min=min(coalesce(latency_min,excluded.latency_min),coalesce(excluded.latency_min,latency_min)),
+            latency_max=max(coalesce(latency_max,excluded.latency_max),coalesce(excluded.latency_max,latency_max))
+        """, args.view_of())?
+    trim_samples(mut db, key, hour)?
+}
+
+@derive(std.Json) priv struct StatsWindow {
+    seconds: i64, passes: i64, failures: i64,
+    latency_avg_ms: Option<f64> = .None, latency_min_ms: Option<i64> = .None, latency_max_ms: Option<i64> = .None,
+}
+@derive(std.Json) priv struct StatsHour {
+    hour: str, passes: i64, failures: i64,
+    latency_avg_ms: Option<f64>, latency_min_ms: Option<i64>, latency_max_ms: Option<i64>,
+}
+@derive(std.Json) priv struct CheckEvent { at: str, health: str, message: str }
+@derive(std.Json) priv struct CheckStats { windows: Vec<StatsWindow>, hours: Vec<StatsHour> = [], events: Vec<CheckEvent> = [] }
+
+priv fn stats_row(rows: bsqlite.RowSet, i: u64, seconds: i64) -> StatsWindow fails { bsqlite.Error } {
+    let w = StatsWindow { seconds, passes: integer(rows, i, 0)?, failures: integer(rows, i, 1)? }
+    let count = integer(rows, i, 2)?
+    if count > 0 {
+        w.latency_avg_ms = .Some(integer(rows, i, 3)?.to_f64() / count.to_f64())
+        w.latency_min_ms = .Some(integer(rows, i, 4)?)
+        w.latency_max_ms = .Some(integer(rows, i, 5)?)
+    }
+    move w
+}
+
+priv fn stats_windows(mut db: bsqlite.Database, key: str, now: i64) -> Vec<StatsWindow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(now - 3600)]
+    let raw = db.query_params("""
+        SELECT coalesce(sum(pass),0), coalesce(sum(1-pass),0), count(latency), sum(latency), min(latency), max(latency)
+        FROM (SELECT pass, CASE WHEN pass AND code<>2 THEN ms END AS latency FROM samples WHERE target=? AND at>=? AND code<>-3)
+        """, args.view_of())?
+    let windows: Vec<StatsWindow> = [stats_row(raw, 0, 3600)?]
+    let days: Vec<i64> = [1, 7, 30, 365]
+    for d in days {
+        let seconds = d * 86400
+        let bounds: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(now / 3600 * 3600 - seconds + 3600)]
+        let rows = db.query_params("""
+            SELECT coalesce(sum(passes),0), coalesce(sum(failures),0), coalesce(sum(latency_count),0),
+                sum(latency_sum), min(latency_min), max(latency_max) FROM sample_hours WHERE target=? AND hour>=?
+            """, bounds.view_of())?
+        windows.push(stats_row(rows, 0, seconds)?)
+    }
+    move windows
+}
+
+priv fn check_stats(path: str, key: str, now: i64) -> CheckStats needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let stats = CheckStats { windows: stats_windows(mut db, key, now)? }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(now / 3600 * 3600 - 719*3600)]
+    let hours = db.query_params("SELECT passes,failures,latency_count,latency_sum,latency_min,latency_max,hour FROM sample_hours WHERE target=? AND hour>=? ORDER BY hour", args.view_of())?
+    for i in 0..hours.len() {
+        let w = stats_row(hours, i, 3600)?
+        stats.hours.push(StatsHour { hour: stamp(integer(hours, i, 6)?).replace("Z", ".000Z"), passes: w.passes, failures: w.failures,
+            latency_avg_ms: w.latency_avg_ms, latency_min_ms: w.latency_min_ms, latency_max_ms: w.latency_max_ms })
+    }
+    let target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let events = db.query_params("SELECT at,health,message FROM check_events WHERE target=? ORDER BY id DESC LIMIT 50", target.view_of())?
+    for i in 0..events.len() {
+        stats.events.push(CheckEvent { at: stamp(integer(events, i, 0)?).replace("Z", ".000Z"),
+            health: std.text.ascii_lower_str(string_cell(events, i, 1)?), message: string_cell(events, i, 2)? })
+    }
+    let _ = db.exec("COMMIT")?
+    move stats
+}
+
+priv fn stats_response(path: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let stats = check_stats(path, key, std.sys.Clock.wall().ns / 1000000000) ?? return http.Response.status(500)
+    http.Response.json(200, stats)
+}

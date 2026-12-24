@@ -1,0 +1,68 @@
+namespace native
+
+test "provider JSON escapes text for every status, including recovery and test variants" {
+    let s = Map.new<str, str>()
+    for key in ["server_url", "integration_url", "topic_url", "url", "webhook_url"] {
+        s.insert(key.clone(), "https://hook.invalid/")
+    }
+    for key in ["api_key", "api_token", "login", "phone_number", "receiver_id", "access_token", "bot_id", "token", "receiver", "chat_ids", "auth_id", "auth_token", "from_number", "to_number", "password", "push_key", "app_token", "user_key", "device_token"] {
+        s.insert(key.clone(), "123")
+    }
+    s.insert("session", "a/b c")
+    s.insert("from_email", "test@example.invalid")
+    s.insert("to", "a@example.invalid, b@example.invalid")
+    for status in ["down", "up", "test"] {
+        let m = NotificationMessage { id: "lab/api", incident: 42, title: "Vesper: $status", line: "Lab \"api\" & café", link: "https://status.invalid/incidents", status: status.clone(), at: "2026-01-01T00:00:00Z" }
+        for kind in ["octopush", "onebot", "onechat", "onesender", "openwa", "opsgenie", "opsimate", "pagertree", "pinglet", "plivo", "promosms", "pumble", "pushbullet", "pushdeer", "pushover", "pushplus", "pushy", "resend", "rocket_chat"] {
+            let request = providers_or(s, m, kind) ?? http.ClientRequest.post("")
+            let _ = http.parse_url(request.url)?
+            if request.body is .Json { data } {
+                let _ = std.json.format_pretty(data)?
+                if kind == "openwa" { assert request.url.contains("/sessions/a%2Fb%20c/") }
+                if kind == "promosms" { assert !data.contains("é") && data.contains("\"long-sms\":false") }
+                if kind == "opsgenie" && status == "up" { assert request.url.ends_with("/vesper-incident-42/close?identifierType=alias") }
+                if kind == "resend" { assert data.contains("[\"a@example.invalid\",\"b@example.invalid\"]") }
+            } else { assert false }
+        }
+    }
+}
+
+test "Ooredoo normalizes one batch and multi-request variants fail closed" {
+    let m = NotificationMessage { id: "api", title: "Up", line: "a&b", link: "https://status.invalid", status: "up", at: "2026-01-01T00:00:00Z" }
+    let s = Map.new<str, str>()
+    s.insert("username", "user")
+    s.insert("access_key", "abc")
+    s.insert("bearer_token", "token")
+    s.insert("to", "1234567, +9607654321")
+    let request = providers_or(s, m, "ooredoo") ?? http.ClientRequest.post("")
+    if request.body is .Text { data } {
+        assert data.contains("access_key=YWJj") && data.contains("a%26b") && data.ends_with("batch=9601234567+9607654321")
+    } else { assert false }
+    s.insert("to", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21")
+    assert providers_or(s, m, "ooredoo").is_none()
+    s.insert("server_url", "https://server.invalid")
+    s.insert("session", "session")
+    s.insert("api_key", "key")
+    s.insert("chat_ids", "a,b")
+    assert providers_or(s, m, "openwa").is_none()
+    assert providers_or(s, m, "unknown").is_none()
+}
+
+test "Plivo replaces old messages and Pushover recoveries never page repeatedly" {
+    let m = NotificationMessage { id: "api", title: "Up", line: "a&b", link: "https://status.invalid", status: "up", at: "2026-01-01T00:00:00Z" }
+    let s = Map.new<str, str>()
+    for key in ["auth_id", "auth_token", "from_number", "to_number", "app_token", "user_key"] { s.insert(key.clone(), "123") }
+    s.insert("message_type", "call")
+    assert providers_or(s, m, "plivo").is_none()
+    s.insert("answer_url", "https://answer.invalid/voice?message=old&x=a+b#frag")
+    let call = providers_or(s, m, "plivo") ?? http.ClientRequest.post("")
+    if call.body is .Json { data } {
+        assert data.contains("?x=a+b&message=Up%0Aa%26b") && !data.contains("old") && data.contains("#frag")
+    } else { assert false }
+    s.insert("priority", "2")
+    s.insert("sound_up", "magic")
+    let recovery = providers_or(s, m, "pushover") ?? http.ClientRequest.post("")
+    if recovery.body is .Json { data } {
+        assert data.contains("\"priority\":1") && data.contains("magic") && !data.contains("retry")
+    } else { assert false }
+}

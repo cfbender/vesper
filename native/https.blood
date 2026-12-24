@@ -1,0 +1,103 @@
+namespace native
+
+// Keep the HTTP parser, address policy and redirect handling in Blood. Only
+// the TLS records on this one already-connected peer go through OpenSSL.
+priv fn secure_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, extra: str) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, OpenSSL } {
+    let deadline = std.sys.Clock.now() + request.timeout.total_ms * 1000000
+    let headers = ""
+    for field in request.headers.entries() {
+        let value = std.text.from_utf8_slice(field.value.view_of()) ?? return .None
+        headers.push("${field.name}: $value\r\n")
+    }
+    if !request.headers.contains("Content-Type") && request.body.default_content_type() is .Some(kind) {
+        headers.push("Content-Type: $kind\r\n")
+    }
+    let head = http.format_request_head(request.method, url, "*/*", headers, request.body.len(), false) ?? return .None
+    for ip in ips {
+        let peer = probe_socket(ip, url.port) ?? return .None
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let left = deadline - now
+        let timeout = std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+        let fd = std.sys.Net.connect(peer, .Some(timeout)) ?? continue
+        std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); continue }
+        let raw = std.os.into_raw(move fd)
+        defer { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        let session = secure_start(raw, bare_host(url.host), extra, deadline)
+        if session == 0 { continue }
+        defer { OpenSSL.finish(session) }
+        // Never replay a notification once any request bytes might have left.
+        if OpenSSL.write(session, std.bytes.of_str(head)) != 1 { return .None }
+        let sent = match request.body {
+            .Empty => 1i32
+            .Json { data } => OpenSSL.write(session, std.bytes.of_str(data))
+            .Text { data } => OpenSSL.write(session, std.bytes.of_str(data))
+            .Bytes { data } => OpenSSL.write(session, data.view_of())
+        }
+        if sent != 1 { return .None }
+        return secure_response(session, request)
+    }
+    .None
+}
+
+priv fn secure_response(session: u64, request: http.ClientRequest) -> Option<http.ClientResponse> needs { OpenSSL } {
+    let block = std.bytes.Bytes.zeroed(16384)
+    let rx = std.bytes.Bytes.new()
+    let scan = 0u64
+    let start = 0u64
+    let head = loop {
+        let end = rx.view_of().find(scan, rx.len(), "\r\n\r\n")
+        if end != rx.len() {
+            if end + 4 > 65536 { return .None }
+            let parsed = http.parse_reply_head(rx.view_range(start, end + 4), request.method is .Head) ?? return .None
+            start = end + 4
+            if parsed.status >= 200 { break move parsed }
+            if parsed.status == 101 { return .None }
+            scan = start
+            continue
+        }
+        if rx.len() >= 65536 { return .None }
+        scan = if rx.len() > start + 3 { rx.len() - 3 } else { start }
+        let n = OpenSSL.read(session, mut block.slice_mut(0, 16384))
+        if n <= 0 { return .None }
+        rx.push_bytes(block.view_range(0, n.to_u64()))
+    }
+    let headers = http.ClientHeaders.new()
+    for line in head.headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .None
+        let name = line[..colon].clone()
+        let value = line[colon+1..].trim().clone()
+        headers.append(name, value) ?? return .None
+    }
+    let limit = request.max_response_bytes
+    if head.framing is .Sized { len } && len > limit { return .None }
+    let body = std.bytes.Bytes.new()
+    let chunks = http.ChunkedDecoder.new()
+    let wire = 0u64
+    loop {
+        let data = rx.view_range(start, rx.len())
+        if head.framing is .Empty { break }
+        if head.framing is .Chunked {
+            wire += data.len
+            if wire > limit * 8 + 65536 { return .None }
+            let _ = chunks.feed_bounded(data, mut body, limit) ?? return .None
+            if chunks.is_done() { break }
+        } else {
+            if body.len() + data.len > limit { return .None }
+            body.push_bytes(data)
+            if head.framing is .Sized { len } && body.len() >= len {
+                if body.len() != len { return .None }
+                break
+            }
+        }
+        let n = OpenSSL.read(session, mut block.slice_mut(0, 16384))
+        if n == 0 && head.framing is .UntilClose { break }
+        if n <= 0 { return .None }
+        rx.clear()
+        start = 0
+        rx.push_bytes(block.view_range(0, n.to_u64()))
+    }
+    .Some(http.ClientResponse { status: head.status, headers: move headers, body: body.into_vec(), method: request.method, url: request.url.clone() })
+}

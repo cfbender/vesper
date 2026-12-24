@@ -1,0 +1,247 @@
+namespace native
+
+@derive(Copy)
+priv struct State { streak: i64 = 0, down: bool = false }
+
+priv fn advance(old: State, pass: bool, failures: i64, recoveries: i64) -> State {
+    if pass {
+        let count = std.num.max<i64>(0, old.streak) + 1
+        return State { streak: count, down: old.down && count < recoveries }
+    }
+    let count = std.num.min<i64>(0, old.streak) - 1
+    State { streak: count, down: old.down || count <= -failures }
+}
+
+@derive(std.Json) priv struct Reading {
+    at: i64 = 0, code: i64 = 0, health: str = "Pending", message: str = "Waiting for a sample",
+    recent: Vec<bool> = [], latency: Vec<i64> = [], uptime: Vec<str> = [], changes: Vec<str> = [],
+}
+
+@derive(std.Json) priv struct Snapshot {
+    time: str = "", health: str = "Pending", events: Vec<str> = [], readings: Vec<Reading> = [], due: Vec<u64> = [],
+    mail: str = "", open: bool = false, silence: i64 = 0, acknowledged: bool = false, outage: i64 = 0,
+}
+
+priv fn flag(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+priv fn stamp(at: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: at * 1000000000 }) }
+
+priv fn integer(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(.Int(n)) = rows.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    n
+}
+
+priv fn string_cell(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error, std.Malformed } {
+    let .Some(.Text(raw)) = rows.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    std.text.from_utf8_slice(raw)?
+}
+
+priv fn state_name(s: State) -> str {
+    if s.down { if s.streak > 0 { "Recovering" } else { "Down" } }
+    else if s.streak < 0 { "Suspect" } else { "Healthy" }
+}
+
+priv fn service_health(readings: Vec<Reading>, open: bool) -> str {
+    let worst = 0u64
+    let stale = false
+    let names: Vec<str> = ["Paused", "Healthy", "Pending", "Stale", "Suspect", "Recovering", "Down"]
+    for i in 0..readings.len() {
+        let h = readings[i].health
+        if h == "Stale" || h == "Pending" { stale = true }
+        for j in 0..names.len() { if h == names[j] && j > worst { worst = j } }
+    }
+    if open && worst > 1 && worst < 6 { return if stale { "Stale" } else { "Recovering" } }
+    names[worst].clone()
+}
+
+priv fn append_sample(mut db: bsqlite.Database, c: Config, o: Observation, open: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key)]
+    let _ = db.exec_params("DELETE FROM stale_checks WHERE target=?", key.view_of())?
+    let prior = db.query_params("SELECT at, streak, down, health, definition FROM samples WHERE target=? ORDER BY id DESC LIMIT 1", key.view_of())?
+    let definition = "${c.kind} ${c.ip.text()}:${c.port} ${c.url} ${c.expected} ${c.failures} ${c.recoveries} ${c.body}"
+    let old = State {}
+    let previous = ""
+    if !prior.is_empty() {
+        previous = string_cell(prior, 0, 3)?
+        old.down = integer(prior, 0, 2)? == 1 && open
+        if (c.kind == "push" || integer(prior, 0, 0)? + c.stale.to_i64() >= o.at) && string_cell(prior, 0, 4)? == definition {
+            old.streak = integer(prior, 0, 1)?
+        }
+    }
+    let push = c.kind == "push"
+    if push {
+        let events = db.query_params("SELECT health FROM check_events WHERE target=? ORDER BY id DESC LIMIT 1", key.view_of())?
+        if !events.is_empty() { previous = string_cell(events, 0, 0)? }
+    }
+    let state = if push { advance(old, o.pass, 1, 1) } else { advance(old, o.pass, c.failures, c.recoveries) }
+    let health = state_name(state)
+    if previous != health {
+        check_event(mut db, c.key, o, health)?
+        if open { transition_event(mut db, c, o.at, previous, health)? }
+    }
+    // A missed deadline changes state but is not a heartbeat or a failed sample.
+    if push && o.code == -3 { return }
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key), .Int(o.at), .Int(o.code), .Int(flag(o.pass)), .Int(o.ms),
+        .Int(state.streak), .Int(flag(state.down)), bsqlite.OwnedVal.text(health), bsqlite.OwnedVal.text(o.message),
+        .Int(flag(previous != health)), bsqlite.OwnedVal.text(definition), .Int(o.nanos)]
+    let _ = db.exec_params("INSERT INTO samples VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)", values.view_of())?
+    rollup(mut db, c.key, o, !push && o.pass)?
+}
+
+priv fn percent(passes: i64, total: i64) -> str {
+    if total == 0 { return "—" }
+    let tenths = (passes * 1000 + total / 2) / total
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn reading(mut db: bsqlite.Database, c: Config, now: i64) -> Reading needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key)]
+    let rows = db.query_params("SELECT at, code, pass, ms, health, message FROM samples WHERE target=? ORDER BY id DESC LIMIT 40", key.view_of())?
+    let r = Reading {}
+    if !rows.is_empty() {
+        r.at = integer(rows, 0, 0)?
+        r.code = integer(rows, 0, 1)?
+        r.health = if c.kind != "push" && now > r.at + c.stale.to_i64() { "Stale" } else { string_cell(rows, 0, 4)? }
+        r.message = string_cell(rows, 0, 5)?
+    }
+    for i in 0..rows.len() {
+        r.recent.push(integer(rows, i, 2)? == 1)
+        r.latency.push(integer(rows, i, 3)?)
+    }
+    let windows = stats_windows(mut db, c.key, now)?
+    for i in 0..windows.len() {
+        r.uptime.push(percent(windows[i].passes, windows[i].passes + windows[i].failures))
+    }
+    let changes = db.query_params("SELECT at, health, message, code FROM check_events WHERE target=? ORDER BY id DESC LIMIT 3", key.view_of())?
+    for i in 0..changes.len() {
+        let at = stamp(integer(changes, i, 0)?)
+        let h = string_cell(changes, i, 1)?
+        let message = string_cell(changes, i, 2)?
+        if i == 0 && c.kind == "push" && r.code != -2 && integer(changes, i, 3)? == -3 {
+            r.health = h.clone()
+            r.message = message.clone()
+            r.code = -3
+        }
+        r.changes.push("$at   $h   $message")
+    }
+    if r.health != "Pending" && !db.query_params("SELECT target FROM stale_checks WHERE target=?", key.view_of())?.is_empty() {
+        r.health = "Stale"; r.message = "Waiting for fresh evidence"
+    }
+    if c.paused || !c.enabled { r.health = "Paused"; r.message = "Checks paused" }
+    move r
+}
+
+priv fn begin_store(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let _ = db.exec("""
+        PRAGMA synchronous=FULL;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, target TEXT, at INTEGER, code INTEGER, pass INTEGER,
+          ms INTEGER, streak INTEGER, down INTEGER, health TEXT, message TEXT, changed INTEGER, definition TEXT, nanos INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS samples_target ON samples(target,id);
+        CREATE INDEX IF NOT EXISTS samples_window ON samples(target,at,pass);
+        CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY, target TEXT, opened TEXT, resolved TEXT);
+        CREATE TABLE IF NOT EXISTS alerts(outage INTEGER, port INTEGER, event TEXT, accepted INTEGER, PRIMARY KEY(outage,event));
+        CREATE TABLE IF NOT EXISTS deliveries(outage INTEGER, recipient TEXT, sent INTEGER, reminded INTEGER, recovered INTEGER,
+          failed TEXT, PRIMARY KEY(outage,recipient));
+        CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(recipient,recovered,outage);
+        CREATE TABLE IF NOT EXISTS delivery_backoff(recipient TEXT PRIMARY KEY, delay INTEGER, until_at INTEGER);
+        CREATE TABLE IF NOT EXISTS delivery_limits(recipient TEXT PRIMARY KEY, retry_until INTEGER, rejected_revision TEXT);
+        CREATE TABLE IF NOT EXISTS suspect_services(target TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS stale_checks(target TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS silences(target TEXT PRIMARY KEY, until_at INTEGER);
+        CREATE TABLE IF NOT EXISTS acknowledgements(outage INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS acknowledgements_at(outage INTEGER PRIMARY KEY, at INTEGER);
+        CREATE TABLE IF NOT EXISTS incident_events(id INTEGER PRIMARY KEY, outage INTEGER, at INTEGER, message TEXT);
+        CREATE INDEX IF NOT EXISTS incident_history ON incident_events(outage,id);
+        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, action TEXT, target TEXT);
+        """)?
+    let schema = db.query("SELECT sql FROM sqlite_master WHERE name='samples'")?
+    if !string_cell(schema, 0, 0)?.contains("nanos") {
+        let _ = db.exec("ALTER TABLE samples ADD COLUMN nanos INTEGER DEFAULT 0")?
+    }
+    init_stats(mut db)?
+}
+
+priv fn delivery_status(smtp: u16, accepted: bool) -> str {
+    if smtp == 0 { return if accepted { "Delivered" } else { "Delivery failed" } }
+    if accepted { "SMTP accepted" } else { "SMTP failed" }
+}
+
+priv fn record(service: Service, path: str, observations: Vec<Option<Observation>>, action: Action, smtp: u16) -> (Snapshot, Option<Vec<Alert>>)
+    needs { OpenSSL, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id)]
+    let active = db.query_params("SELECT id FROM outages WHERE target=? AND resolved IS NULL", key.view_of())?
+    let was_open = !active.is_empty()
+    record_action(mut db, service.id, action, now, was_open)?
+    let s = Snapshot {}
+    let latest = 0i64
+    for i in 0..service.checks.len() {
+        let c = service.checks[i]
+        if observations[i] is .Some(o) { append_sample(mut db, c, o, was_open)? }
+        let r = reading(mut db, c, now)?
+        latest = std.num.max<i64>(latest, r.at)
+        s.readings.push(move r)
+    }
+    if latest > 0 { s.time = stamp(latest) }
+    s.health = service_health(s.readings, was_open)
+    if s.health == "Suspect" {
+        let _ = db.exec_params("INSERT OR IGNORE INTO suspect_services VALUES(?)", key.view_of())?
+    } else {
+        let _ = db.exec_params("DELETE FROM suspect_services WHERE target=?", key.view_of())?
+    }
+    let opened = !was_open && s.health == "Down"
+    let closed = was_open && s.health == "Healthy"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stamp(now)), bsqlite.OwnedVal.text(service.id)]
+    if opened { let _ = db.exec_params("INSERT INTO outages(opened,target) VALUES(?,?)", params.view_of())? }
+    if closed || (was_open && s.health == "Paused" && !service.checks[0].paused) {
+        let _ = db.exec_params("UPDATE outages SET resolved=? WHERE target=? AND resolved IS NULL", params.view_of())?
+    }
+    if action == .Silence || action == .Resume || action is .Until(_) {
+        let _ = db.exec_params("DELETE FROM silences WHERE target=?", key.view_of())?
+        if action != .Resume {
+            let end = match action { .Until(t) => t, _ => now + 3600 }
+            let until: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id), .Int(end)]
+            let _ = db.exec_params("INSERT INTO silences VALUES(?,?)", until.view_of())?
+        }
+    }
+    let quiet = db.query_params("SELECT until_at FROM silences WHERE target=?", key.view_of())?
+    if !quiet.is_empty() { s.silence = integer(quiet, 0, 0)? }
+    let history = db.query_params("SELECT opened, resolved, id FROM outages WHERE target=? ORDER BY id DESC LIMIT 3", key.view_of())?
+    let enabled = service.checks[0].notifications && (smtp != 0 || service.checks[0].channels.enabled)
+    s.mail = if !enabled { "Alerts off" } else if smtp != 0 { "SMTP ready" } else { "Alerts ready" }
+    for i in 0..history.len() {
+        let start = string_cell(history, i, 0)?
+        let end = if history.cell(i, 1) is .Some(.Text(stop)) { std.text.from_utf8_slice(stop)? } else { "Open" }
+        s.events.push("$start  →  $end")
+        if i != 0 { continue }
+        s.open = end == "Open"
+        let outage = integer(history, 0, 2)?
+        if s.open { s.outage = outage }
+        let id: Vec<bsqlite.OwnedVal> = [.Int(outage)]
+        if s.open {
+            if action == .Acknowledge {
+                let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements VALUES(?)", id.view_of())?
+                let ack: Vec<bsqlite.OwnedVal> = [.Int(outage), .Int(now)]
+                let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements_at VALUES(?,?)", ack.view_of())?
+            }
+            if action == .Unacknowledge {
+                let _ = db.exec_params("DELETE FROM acknowledgements WHERE outage=?", id.view_of())?
+                let _ = db.exec_params("DELETE FROM acknowledgements_at WHERE outage=?", id.view_of())?
+            }
+            s.acknowledged = !db.query_params("SELECT outage FROM acknowledgements WHERE outage=?", id.view_of())?.is_empty()
+        }
+        if !enabled { continue }
+        let destination: Vec<bsqlite.OwnedVal> = [.Int(outage), .Int(smtp.to_i64())]
+        let previous = db.query_params("SELECT accepted FROM alerts WHERE outage=? AND port=? ORDER BY rowid DESC LIMIT 1", destination.view_of())?
+        let accepted = !previous.is_empty() && integer(previous, 0, 0)? == 1
+        if !previous.is_empty() { s.mail = delivery_status(smtp, accepted) }
+    }
+    let alert: Option<Vec<Alert>> = if enabled { pending_alerts(mut db, service, s, smtp, now)? } else { .None }
+    let _ = db.exec("COMMIT")?
+    (move s, move alert)
+}

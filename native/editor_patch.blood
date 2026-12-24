@@ -1,0 +1,173 @@
+namespace native
+
+priv struct EditorChange { path: str, value: str }
+
+// Render a semantic edit independently of the text patch. The empty path
+// means no edit; the empty replacement means remove a mapping entry.
+priv fn editor_render(d: yaml.Doc, n: yaml.NodeId, path: str, value: str) -> str fails { InvalidConfig } {
+    if d.kind(n) is .Scalar {
+        if d.is_null(n) { return "null" }
+        if d.as_bool(n) is .Some(b) { return std.json.encode(b) }
+        if d.as_u64(n) is .Some(u) { return "$u" }
+        return std.json.encode(scalar(d, n)?)
+    }
+    if d.kind(n) is .Seq {
+        let items: Vec<str> = []
+        for i in 0..d.child_count(n) { items.push(editor_render(d, d.at(n, i) ?? fail InvalidConfig {}, "", "")?) }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    let split: Option<std.text.Pair> = try std.text.split_once(path, "/")
+    let head = if split is .Some(p) { p.before.clone() } else { path.clone() }
+    let pairs: Vec<str> = []
+    for i in 0..d.pair_count(n) {
+        let key = editor_key(d, n, i)?
+        let child = field(d, n, key)?
+        let text = if path.is_empty() || key != head { editor_render(d, child, "", "")? }
+            else if split is .Some(p) { editor_render(d, child, p.after, value)? }
+            else { value.clone() }
+        if !text.is_empty() { pairs.push("${std.json.encode(key)}: $text") }
+    }
+    if !path.is_empty() && d.get(n, head).is_none() {
+        if split.is_some() || value.is_empty() { fail InvalidConfig {} }
+        pairs.push("${std.json.encode(head)}: $value")
+    }
+    "{${std.text.join(pairs, ", ")}}"
+}
+
+priv fn editor_diff(a: yaml.Doc, old: yaml.NodeId, b: yaml.Doc, next: yaml.NodeId, prefix: str, mut changes: Vec<EditorChange>) fails { InvalidConfig } {
+    for i in 0..a.pair_count(old) {
+        let key = editor_key(a, old, i)?
+        if b.get(next, key).is_some() { continue }
+        // Reset an explicitly configured field in place when possible, so
+        // comments on a toggle survive switching it back to its default.
+        let parts = prefix.split("/")
+        let value = ""
+        if parts.len() == 2 || parts.len() == 4 || (parts.len() == 6 && (key == "enabled" || key == "name")) {
+            let defaults = editor_doc(editor_schema(parts[parts.len() - 2]))?
+            let node = field(defaults, defaults.root_id() ?? fail InvalidConfig {}, key)?
+            if !defaults.is_null(node) { value = editor_value(defaults, node, key, false, false)? }
+        }
+        changes.push(EditorChange { path: "$prefix/$key", value })
+    }
+    for i in 0..b.pair_count(next) {
+        let key = editor_key(b, next, i)?
+        if key.is_empty() || key.contains("/") { fail InvalidConfig {} }
+        let v = field(b, next, key)?
+        let text = editor_render(b, v, "", "")?
+        if a.get(old, key) is .Some(u) {
+            if editor_render(a, u, "", "")? == text { continue }
+            if a.kind(u) is .Map && b.kind(v) is .Map && key != "headers" && key != "token" {
+                editor_diff(a, u, b, v, "$prefix/$key", mut changes)?
+                continue
+            }
+        }
+        changes.push(EditorChange { path: "$prefix/$key", value: text })
+    }
+}
+
+// Restrict textual writes to unambiguous one-line values and ordinary
+// block maps. Skip quoted delimiters; never consume a trailing comment.
+priv fn editor_delimiter(s: str, start: u64, flow: bool) -> u64 fails { InvalidConfig } {
+    let quote = 0u8
+    let depth = 0u64
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10 || c == 13 { break }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if c == 92 && quote == 34 { i += 1 }
+        } else if c == 34 || c == 39 { quote = c }
+        else if c == 35 && (i == start || s.byte(i - 1) <= 32) { break }
+        else if c == 123 || c == 91 { depth += 1 }
+        else if c == 125 || c == 93 {
+            if depth == 0 { break }
+            depth -= 1
+        } else if flow && depth == 0 && c == 44 { break }
+        i += 1
+    }
+    if quote != 0 || depth != 0 || i > s.len() { fail InvalidConfig {} }
+    i
+}
+
+priv fn editor_spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) == 32 { i += 1 }
+    i
+}
+
+priv fn editor_patch_at(s: str, start: u64, path: str, value: str) -> str fails { InvalidConfig } {
+    let split: Option<std.text.Pair> = try std.text.split_once(path, "/")
+    let head = if split is .Some(p) { p.before.clone() } else { path.clone() }
+    let index = start
+    let indent = std.u64.MAX
+    let flow = false
+    let previous = start
+    let insertion = start
+    while index < s.len() {
+        let pos = editor_spaces(s, index)
+        if pos == s.len() { break }
+        let c = s.byte(pos)
+        let line = s.find_from("\n", pos) ?? s.len()
+        let after = if line < s.len() { line + 1 } else { line }
+        if !flow && (c == 35 || c == 10 || c == 13) { index = after; continue }
+        if indent == std.u64.MAX {
+            if c == 123 { flow = true; index = pos + 1; indent = 0; continue }
+            indent = pos - index
+        }
+        if flow && c == 125 {
+            let sep = if previous == start { "" } else { ", " }
+            if split.is_some() || value.is_empty() { fail InvalidConfig {} }
+            return "${s[0..pos]}$sep${std.json.encode(head)}: $value${s[pos..s.len()]}"
+        }
+        if !flow {
+            if pos - index < indent { break }
+            insertion = after
+            if pos - index > indent { index = after; continue }
+        }
+        let colon = s.find_from(":", pos) ?? fail InvalidConfig {}
+        if colon >= line { fail InvalidConfig {} }
+        let key = s[pos..colon].trim()
+        let begin = editor_spaces(s, colon + 1)
+        if key == head || key == std.json.encode(head) || key == "'$head'" {
+            if split is .Some(p) {
+                if begin < line && s.byte(begin) == 123 { return editor_patch_at(s, begin, p.after, value)? }
+                if flow || (begin < line && s.byte(begin) != 35 && s.byte(begin) != 13) { fail InvalidConfig {} }
+                return editor_patch_at(s, after, p.after, value)?
+            }
+            let delim = editor_delimiter(s, begin, flow)?
+            let end = delim
+            while end > begin && s.byte(end - 1) <= 32 { end -= 1 }
+            if s[begin..end].contains(" #") || s[begin..end].contains("\t#") { fail InvalidConfig {} }
+            if !value.is_empty() { return "${s[0..begin]}$value${s[end..s.len()]}" }
+            if !flow {
+                if delim < line && s.byte(delim) == 35 { fail InvalidConfig {} }
+                return "${s[0..index]}${s[after..s.len()]}"
+            }
+            if delim < s.len() && s.byte(delim) == 44 { return "${s[0..index]}${s[delim + 1..s.len()]}" }
+            let cut = if previous == start { index } else { previous }
+            return "${s[0..cut]}${s[delim..s.len()]}"
+        }
+        if !flow { index = after; continue }
+        let delim = editor_delimiter(s, begin, true)?
+        if delim >= s.len() || (s.byte(delim) != 44 && s.byte(delim) != 125) { fail InvalidConfig {} }
+        previous = delim
+        index = if s.byte(delim) == 44 { delim + 1 } else { delim }
+    }
+    if flow || split.is_some() || value.is_empty() { fail InvalidConfig {} }
+    let pad = ""
+    if indent != std.u64.MAX { for i in 0..indent { pad.push(" ") } }
+    let nl = if s.contains("\r\n") { "\r\n" } else { "\n" }
+    let sep = if insertion > 0 && s.byte(insertion - 1) != 10 { nl.clone() } else { "" }
+    "${s[0..insertion]}$sep$pad${std.json.encode(head)}: $value$nl${s[insertion..s.len()]}"
+}
+
+priv fn editor_patch(s: str, path: str, value: str) -> str fails { InvalidConfig } {
+    let d = editor_doc(s)?
+    let updated = editor_patch_at(s, 0, path, value)?
+    let check = editor_doc(updated)?
+    let wanted = if d.root_id() is .Some(root) { editor_render(d, root, path, value)? }
+        else { "{${std.json.encode(path)}: $value}" }
+    if editor_render(check, check.root_id() ?? fail InvalidConfig {}, "", "")? != wanted { fail InvalidConfig {} }
+    move updated
+}

@@ -1,0 +1,159 @@
+namespace native
+
+priv struct NotificationMessage { id: str, title: str, line: str, link: str, status: str, at: str, incident: i64 = 0 }
+
+priv fn dedup_key(m: NotificationMessage) -> str {
+    if m.status == "test" { return "vesper/test" }
+    if m.incident > 0 { return "vesper/incident/${m.incident}" }
+    "vesper/summary"
+}
+priv enum DeliveryResult { Accepted, Rejected, Transient, RetryAfter(u64) }
+
+// Unlike checks, notifications can reach public destinations without an allowlist.
+// Keep the chosen address pinned, but retain the original host for TLS and HTTP.
+priv fn notification_address(host: str, ranges: Vec<Cidr>) -> Option<str> needs { std.sys.Dns } {
+    if !valid_probe_host(host) { return .None }
+    let literal = http.parse_ip(host).is_some()
+    let answers: Vec<str> = if literal { [host.clone()] } else { std.sys.Dns.resolve(host) ?? return .None }
+    for i in 0..answers.len() {
+        if i == 16 { break }
+        let .Some(ip) = http.parse_ip(answers[i]) else { continue }
+        if permitted(ip, ranges, literal) { return .Some(answers[i].clone()) }
+        if http.is_private(answers[i]) { continue }
+        match canonical_ip(ip) {
+            .V4 { addr } => { if denied_v4(addr) { continue } }
+            .V6 { hi, lo } => { if denied_v6(hi, lo) { continue } }
+        }
+        return .Some(answers[i].clone())
+    }
+    .None
+}
+
+priv fn form_value(value: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 {
+            out.push_byte(b)
+        } else if b == 32 { out.push_byte(43) }
+        else {
+            out.push_byte(37)
+            out.push_byte(digits.byte(b.to_u64() / 16))
+            out.push_byte(digits.byte(b.to_u64() % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn notification_request(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    if kind != "webhook" && kind != "telegram" && kind != "slack" && kind != "discord" && kind != "ntfy" && kind != "pagerduty" {
+        return provider_request(s, m, kind)
+    }
+    let text = provider_text(m)
+    let url = s.get("url") ?? ""
+    let data = ""
+    let auth = s.get("authorization") ?? ""
+    let form = (s.get("content_type") ?? "json") == "form"
+    if kind == "ntfy" {
+        url = s.get("server_url") ?? "https://ntfy.sh"
+        let topic = s.get("topic") ?? return .None
+        let priority = std.num.parse_u64(s.get("priority") ?? "4") ?? return .None
+        if m.status == "up" && priority > 1 { priority -= 1 }
+        let tag = if m.status == "up" { "green_circle" } else if m.status == "test" { "test_tube" } else { "red_circle" }
+        data = "{\"topic\":${std.json.encode(topic)},\"title\":${std.json.encode(m.title)},\"message\":${std.json.encode(m.line)},\"priority\":$priority,\"tags\":[\"$tag\"],\"click\":${std.json.encode(m.link)}"
+        if s.lookup("icon") is .Some(icon) { data.push(",\"icon\":${std.json.encode(icon)}") }
+        data.push("}")
+        if s.lookup("access_token") is .Some(token) { auth = "Bearer $token" }
+        else if s.lookup("username") is .Some(user) {
+            let password = s.get("password") ?? ""
+            auth = provider_basic(user, password)
+        }
+    } else if kind == "slack" || kind == "discord" {
+        url = s.get("webhook_url") ?? return .None
+        if kind == "slack" { data = slack_payload(s, m, text) }
+        else {
+            data = discord_payload(s, m)
+            if s.lookup("thread_id") is .Some(thread) {
+                url.push(if url.contains("?") { "&" } else { "?" })
+                url.push("thread_id=${form_value(thread)}")
+            }
+        }
+    } else if kind == "pagerduty" {
+        url = s.get("integration_url") ?? "https://events.pagerduty.com/v2/enqueue"
+        let key = s.get("integration_key") ?? return .None
+        let action = if m.status == "up" { s.get("auto_resolve") ?? "resolve" } else { "trigger" }
+        let severity = s.get("severity") ?? "warning"
+        let summary = "${m.title} ${m.line}"
+        let dedup = dedup_key(m)
+        data = "{\"routing_key\":${std.json.encode(key)},\"event_action\":${std.json.encode(action)},\"dedup_key\":${std.json.encode(dedup)},\"payload\":{\"summary\":${std.json.encode(summary)},\"severity\":${std.json.encode(severity)},\"source\":${std.json.encode(m.id)}},\"client\":\"Vesper\",\"client_url\":${std.json.encode(m.link)}}"
+    } else if kind == "telegram" {
+        let base = s.get("server_url") ?? "https://api.telegram.org"
+        while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        let token = s.get("bot_token") ?? return .None
+        let chat = s.get("chat_id") ?? return .None
+        url = "$base/bot$token/sendMessage"
+        data = "{\"chat_id\":${std.json.encode(chat)},\"text\":${std.json.encode(text)},\"link_preview_options\":{\"is_disabled\":true}"
+        if s.lookup("message_thread_id") is .Some(topic) { data.push(",\"message_thread_id\":${std.json.encode(topic)}") }
+        if s.contains("silent") { data.push(",\"disable_notification\":true") }
+        if s.contains("protect_content") { data.push(",\"protect_content\":true") }
+        data.push("}")
+    } else if form {
+        data = "title=${form_value(m.title)}&text=${form_value(text)}&link=${form_value(m.link)}&status=${form_value(m.status)}&at=${form_value(m.at)}"
+    } else {
+        let lines = m.line.split("\n")
+        data = "{\"title\":${std.json.encode(m.title)},\"text\":${std.json.encode(text)},\"lines\":${std.json.encode(lines)},\"link\":${std.json.encode(m.link)},\"status\":${std.json.encode(m.status)},\"at\":${std.json.encode(m.at)},\"incident\":null}"
+    }
+    let request = http.ClientRequest.post(url)
+    if !auth.is_empty() { request.headers.append("Authorization", auth) ?? return .None }
+    if form {
+        request.headers.append("Content-Type", "application/x-www-form-urlencoded") ?? return .None
+        request.body = .Text { data: move data }
+    } else { request.body = .Json { data: move data } }
+    .Some(move request)
+}
+
+// Apply the same pinned single-hop policy and response limits to every method,
+// including token acquisition and provider-supplied GET/PUT requests.
+priv fn deliver_http(s: Map<str, str>, n: Notifications, request: http.ClientRequest, kind: str, mut token: str) -> DeliveryResult
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let url = http.parse_url(request.url) ?? return .Rejected
+    if url.host.contains("@") || request.url.contains("#") || request.url.contains("\\") { return .Rejected }
+    let ip = notification_address(bare_host(url.host), n.ranges) ?? return .Rejected
+    let extra = ""
+    if url.scheme is .Https && !n.private_ca_file.is_empty() {
+        extra = read_secret("file:${n.private_ca_file}") ?? return .Rejected
+        if !extra.contains("-----BEGIN CERTIFICATE-----") || !extra.contains("-----END CERTIFICATE-----") { return .Rejected }
+    }
+    let result = pinned_http(request, url, [ip], extra)
+    let .Some(response) = move result else { return .Transient }
+    let verdict = notification_verdict(kind, s, response)
+    if verdict is .Accepted && token.is_empty() && (kind == "microsoft_graph" || kind == "teltonika") {
+        let json = std.json.Cursor.new(response.body.view_of())
+        let field = if kind == "microsoft_graph" { json.field("access_token") ?? return .Rejected }
+            else { (json.field("data") ?? return .Rejected).field("token") ?? return .Rejected }
+        token = field.as_str() ?? return .Rejected
+        if token.trim().is_empty() { return .Rejected }
+    }
+    verdict
+}
+
+// One attempt per plan. Persist the first non-acceptance before another pass;
+// sleeping in the worker would lose a server deadline on restart.
+priv fn deliver_notification(n: Notifications, c: NotificationChannel, m: NotificationMessage) -> DeliveryResult
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let s = c.values
+    if c.kind == "smtp" { return deliver_mail(s, n, m) }
+    let plan: Vec<http.ClientRequest> = if c.kind == "aliyun_sms" { [aliyun_sms(s, m) ?? return .Rejected] }
+        else { notification_plan(s, m, c.kind) ?? return .Rejected }
+    let token = ""
+    defer { std.text.zeroize(mut token) }
+    for i in 0..plan.len() {
+        plan[i].timeout.total_ms = 20000
+        plan[i].max_response_bytes = 65536
+        if !token.is_empty() { plan[i].headers.set("Authorization", "Bearer $token") ?? return .Rejected }
+        let result = deliver_http(s, n, plan[i], c.kind, mut token)
+        if !(result is .Accepted) { return move result }
+    }
+    .Accepted
+}

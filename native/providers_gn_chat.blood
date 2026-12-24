@@ -1,0 +1,64 @@
+namespace native
+
+priv fn gn_chat(s: Map<str, str>, m: NotificationMessage, kind: str, dedup: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let text = provider_text(m)
+    let url = ""
+    let data = ""
+    let auth = ""
+    if kind == "kook" {
+        let token = s.get("bot_token") ?? return .None
+        let channel = s.get("channel_id") ?? return .None
+        url = "https://www.kookapp.cn/api/v3/message/create"
+        auth = "Bot $token"
+        data = "{\"type\":1,\"target_id\":${std.json.encode(channel)},\"content\":${std.json.encode(text)}}"
+    } else if kind == "line" {
+        let token = s.get("channel_access_token") ?? return .None
+        let user = s.get("user_id") ?? return .None
+        url = "https://api.line.me/v2/bot/message/push"
+        auth = "Bearer $token"
+        data = "{\"to\":${std.json.encode(user)},\"messages\":[{\"type\":\"text\",\"text\":${std.json.encode(gn_clip(text, 5000))}}]}"
+    } else if kind == "matrix" {
+        let base = s.get("homeserver_url") ?? return .None
+        let room = s.get("room_id") ?? return .None
+        let token = s.get("access_token") ?? return .None
+        let txn = std.enc.hex_32(sha256(std.bytes.of_str("$dedup\n${m.at}\n$text")))
+        url = provider_join(base, "_matrix/client/v3/rooms/${gn_segment(room)}/send/m.room.message/${txn[..32]}")
+        auth = "Bearer $token"
+        data = "{\"msgtype\":\"m.text\",\"body\":${std.json.encode(text)}}"
+    } else if kind == "max" {
+        let base = s.get("api_url") ?? "https://platform-api.max.ru"
+        let chat = s.get("chat_id") ?? return .None
+        let _ = std.num.parse_i64(chat) ?? return .None
+        url = provider_join(base, "messages?chat_id=${form_value(chat)}")
+        auth = s.get("bot_token") ?? return .None
+        data = "{\"text\":${std.json.encode(text)}}"
+    } else if kind == "360messenger" {
+        let token = s.get("auth_token") ?? return .None
+        let recipients = s.get("recipients") ?? return .None
+        let recipient = recipients.trim()
+        if recipient.is_empty() || recipient.contains(",") { return .None }
+        let target = s.get("recipient_type") ?? "phone"
+        if target != "phone" && target != "group" { return .None }
+        let field = if target == "group" { "groupId" } else { "phonenumber" }
+        url = if target == "group" { "https://api.360messenger.com/v2/sendGroup" } else { "https://api.360messenger.com/v2/sendMessage" }
+        auth = "Bearer $token"
+        data = "{\"$field\":${std.json.encode(recipient)},\"text\":${std.json.encode(text)}}"
+    } else if kind == "milky" {
+        let base = s.get("server_url") ?? return .None
+        let receiver = std.num.parse_i64(s.get("receiver_id") ?? "") ?? return .None
+        let target = s.get("message_type") ?? "private"
+        if target != "group" && target != "private" { return .None }
+        let field = if target == "group" { "group_id" } else { "user_id" }
+        url = provider_join(base, "api/send_${target}_message")
+        if s.lookup("access_token") is .Some(token) { auth = "Bearer $token" }
+        data = "{\"$field\":$receiver,\"message\":[{\"type\":\"text\",\"data\":{\"text\":${std.json.encode(text)}}}]}"
+    } else {
+        // Microsoft Graph needs an OAuth token exchange before sendMail.
+        return .None
+    }
+    let request = provider_json(url, data)
+    if kind == "matrix" { request.method = .Put }
+    if kind == "360messenger" { request.headers.append("Accept", "application/json") ?? return .None }
+    if kind != "milky" || !auth.is_empty() { request.headers.append("Authorization", auth) ?? return .None }
+    .Some(move request)
+}

@@ -1,0 +1,88 @@
+namespace native
+
+priv fn graph_addresses(s: Map<str, str>, key: str) -> str {
+    let items: Vec<str> = []
+    for address in notification_items(s.get(key) ?? "") {
+        items.push("{\"emailAddress\":{\"address\":${std.json.encode(address)}}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+// The first exchange obtains the token, which is applied only to the second
+// request. Graph's two origins are fixed; both RutOS requests use one origin.
+priv fn token_plan(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<Vec<http.ClientRequest>> {
+    let plan: Vec<http.ClientRequest> = []
+    if kind == "microsoft_graph" {
+        let tenant = form_value(s.get("tenant_id") ?? return .None).replace("+", "%20")
+        let sender = form_value(s.get("mailbox") ?? return .None).replace("+", "%20")
+        let client = form_value(s.get("client_id") ?? return .None)
+        let secret = form_value(s.get("client_secret") ?? return .None)
+        let url = "https://login.microsoftonline.com/$tenant/oauth2/v2.0/token"
+        plan.push(provider_form(url, "client_id=$client&client_secret=$secret&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default&grant_type=client_credentials"))
+        let body = std.json.encode("${m.line}\n${m.link}")
+        let data = "{\"message\":{\"subject\":${std.json.encode(m.title)},\"body\":{\"contentType\":\"Text\",\"content\":$body}"
+        data.push(",\"toRecipients\":${graph_addresses(s, "to")},\"ccRecipients\":${graph_addresses(s, "cc")},\"bccRecipients\":${graph_addresses(s, "bcc")}},\"saveToSentItems\":false}")
+        plan.push(provider_json("https://graph.microsoft.com/v1.0/users/$sender/sendMail", data))
+    } else {
+        let url = http.parse_url(s.get("url") ?? return .None) ?? return .None
+        let base = http.origin(url)
+        let user = std.json.encode(s.get("username") ?? return .None)
+        let password = std.json.encode(s.get("password") ?? return .None)
+        plan.push(provider_json("$base/api/login", "{\"username\":$user,\"password\":$password}"))
+        let modem = std.json.encode(s.get("modem") ?? return .None)
+        let phone = std.json.encode(s.get("phone_number") ?? return .None)
+        let text = provider_text(m)
+        let count = 0u64
+        for i in 0..text.len() {
+            if !text.is_char_boundary(i) { continue }
+            if count == 160 { text = "${text[0..text.floor_char_boundary(i - 1)]}…"; break }
+            count += 1
+        }
+        plan.push(provider_json("$base/api/messages/actions/send", "{\"data\":{\"modem\":$modem,\"number\":$phone,\"message\":${std.json.encode(text)}}}"))
+    }
+    .Some(move plan)
+}
+
+priv fn notification_plan(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<Vec<http.ClientRequest>> needs { OpenSSL } {
+    let plan: Vec<http.ClientRequest> = []
+    if m.status == "up" && s.lookup("auto_resolve") is .Some("none") { return .Some(move plan) }
+    if kind == "microsoft_graph" || kind == "teltonika" { return token_plan(s, m, kind) }
+    if kind == "indigo" && s.contains("action_group_id") {
+        let settings = s.clone()
+        let group = std.num.parse_i64(settings.remove("action_group_id") ?? return .None) ?? return .None
+        let update = notification_request(settings, m, kind) ?? return .None
+        let action = update.clone()
+        action.body = .Json { data: "{\"id\":\"vesper\",\"message\":\"indigo.actionGroup.execute\",\"objectId\":$group}" }
+        plan.push(move update)
+        plan.push(move action)
+        return .Some(move plan)
+    }
+    let key = match kind {
+        "360messenger" => "recipients"
+        "openwa" => "chat_ids"
+        "sms_gateway" | "ooredoo" => "to"
+        "smseagle" => if s.lookup("api_version") == .Some("v1") && (s.get("recipient_type") ?? "phone") != "phone" { "recipients" } else { "" }
+        "smsir" => "mobiles"
+        "amootsms" => if s.contains("use_pattern") { "mobiles" } else { "" }
+        "wxpusher" => "spt"
+        _ => ""
+    }
+    if key.is_empty() {
+        plan.push(notification_request(s, m, kind) ?? return .None)
+        return .Some(move plan)
+    }
+    let width = if kind == "wxpusher" { 10u64 } else if kind == "ooredoo" { 20u64 } else { 1u64 }
+    let raw = s.get(key) ?? return .None
+    if kind == "ooredoo" { raw = raw.replace(" ", ",").replace("\t", ",") }
+    let items = notification_items(raw)
+    if items.is_empty() { return .None }
+    let settings = s.clone()
+    let start = 0u64
+    while start < items.len() {
+        let end = std.num.min(start + width, items.len())
+        settings.insert(key.clone(), std.text.join(items.slice(start, end), ","))
+        plan.push(notification_request(settings, m, kind) ?? return .None)
+        start = end
+    }
+    .Some(move plan)
+}

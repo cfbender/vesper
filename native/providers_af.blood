@@ -1,0 +1,192 @@
+namespace native
+
+priv fn af_path(value: str) -> str {
+    form_value(value).replace("+", "%20").replace("%7E", "~")
+}
+
+priv fn af_truncate(value: str, limit: u64) -> str {
+    let count = 0u64
+    let cut = 0u64
+    for i in 0..value.len() {
+        if (value.byte(i) & 192) == 128 { continue }
+        count += 1
+        if count == limit { cut = i }
+        if count > limit { return "${value[..cut]}…" }
+    }
+    value.clone()
+}
+
+priv fn af_html(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn af_brevo(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> {
+    let email = s.get("from_email") ?? return .None
+    let name = s.get("from_name") ?? "Vesper"
+    let subject = m.title.clone()
+    if s.lookup("subject_prefix") is .Some(prefix) { subject = "$prefix ${m.title}" }
+    let link = af_html(m.link)
+    let html = "<html><body><p>${af_html(m.line)}</p><p><a href=\"$link\">$link</a></p></body></html>"
+    let body = "${m.line}\n${m.link}"
+    let data = "{\"sender\":{\"email\":${std.json.encode(email)},\"name\":${std.json.encode(name)}},\"subject\":${std.json.encode(subject)},\"htmlContent\":${std.json.encode(html)},\"textContent\":${std.json.encode(body)}"
+    for key in ["to", "cc", "bcc"] {
+        let addresses = ""
+        let list = s.get(key) ?? ""
+        for item in list.split(",") {
+            let address = item.trim()
+            if address.is_empty() { continue }
+            if !addresses.is_empty() { addresses.push(",") }
+            addresses.push("{\"email\":${std.json.encode(address)}}")
+        }
+        if !addresses.is_empty() { data.push(",\"$key\":[$addresses]") }
+        else if key == "to" { return .None }
+    }
+    data.push("}")
+    let request = provider_json("https://api.brevo.com/v3/smtp/email", data)
+    let key = s.get("api_key") ?? return .None
+    request.headers.append("api-key", key) ?? return .None
+    request.headers.append("Accept", "application/json") ?? return .None
+    .Some(move request)
+}
+
+priv fn providers_af(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let up = m.status == "up"
+    let testing = m.status == "test"
+    let monitor = if testing { "Vesper" } else { m.id.clone() }
+    let dedup = dedup_key(m)
+    let body = "${m.line}\n${m.link}"
+    if kind == "alerta" {
+        let endpoint = s.get("api_endpoint") ?? return .None
+        let env = s.get("environment") ?? return .None
+        let severity = if up { s.get("recover_state") ?? "cleared" } else { s.get("alert_state") ?? "critical" }
+        let value = if up { "UP" } else if testing { "TEST" } else { "DOWN" }
+        let data = "{\"resource\":${std.json.encode(monitor)},\"event\":${std.json.encode(dedup)},\"environment\":${std.json.encode(env)},\"severity\":${std.json.encode(severity)},\"service\":[\"Vesper\"],\"group\":\"Vesper\",\"value\":\"$value\",\"text\":${std.json.encode(m.line)},\"tags\":[\"vesper\"],\"attributes\":{\"link\":${std.json.encode(m.link)}},\"origin\":\"vesper\",\"type\":\"vesperAlert\"}"
+        let request = provider_json(endpoint, data)
+        if s.lookup("api_key") is .Some(key) { request.headers.append("Authorization", "Key $key") ?? return .None }
+        return .Some(move request)
+    }
+    if kind == "alertnow" {
+        let url = s.get("webhook_url") ?? return .None
+        let status = if up { "close" } else { "open" }
+        let event = if up { "INFO" } else { "ERROR" }
+        let summary = "${m.title} - ${m.line}"
+        return .Some(provider_json(url, "{\"summary\":${std.json.encode(summary)},\"event_id\":${std.json.encode(dedup)},\"status\":\"$status\",\"event_type\":\"$event\",\"event_time\":${std.json.encode(m.at)},\"custom_details\":{\"link\":${std.json.encode(m.link)}}}"))
+    }
+    if kind == "apprise" {
+        let base = s.get("server_url") ?? return .None
+        let status = if up { "success" } else if testing { "info" } else { "failure" }
+        let data = "{\"title\":${std.json.encode(m.title)},\"body\":${std.json.encode(body)},\"type\":\"$status\",\"format\":\"text\""
+        let path = "notify/"
+        if s.lookup("config_key") is .Some(key) {
+            path.push(af_path(key))
+            if s.lookup("tag") is .Some(tag) { data.push(",\"tag\":${std.json.encode(tag)}") }
+        } else if s.lookup("urls") is .Some(urls) { data.push(",\"urls\":${std.json.encode(urls)}") }
+        data.push("}")
+        let request = provider_json(provider_join(base, path), data)
+        if s.lookup("username") is .Some(user) {
+            let password = s.get("password") ?? ""
+            request.headers.append("Authorization", provider_basic(user, password)) ?? return .None
+        }
+        return .Some(move request)
+    }
+    if kind == "bale" {
+        let token = s.get("bot_token") ?? return .None
+        if token.is_empty() || token.len() > 128 || token.contains(".") || form_value(token).replace("%3A", ":") != token { return .None }
+        let chat = s.get("chat_id") ?? return .None
+        return .Some(provider_json("https://tapi.bale.ai/bot$token/sendMessage", "{\"chat_id\":${std.json.encode(chat)},\"text\":${std.json.encode(provider_text(m))}}"))
+    }
+    if kind == "bark" {
+        let endpoint = s.get("endpoint") ?? return .None
+        while endpoint.ends_with("/") { endpoint = endpoint[..endpoint.len() - 1].clone() }
+        let group = s.get("group") ?? "Vesper"
+        let sound = s.get("sound") ?? "telegraph"
+        let version = s.get("api_version") ?? "v1"
+        if version == "v2" {
+            return .Some(provider_json(endpoint, "{\"title\":${std.json.encode(m.title)},\"body\":${std.json.encode(m.line)},\"group\":${std.json.encode(group)},\"sound\":${std.json.encode(sound)},\"url\":${std.json.encode(m.link)}}"))
+        }
+        if version != "v1" { return .None }
+        let sep = if endpoint.contains("?") { "&" } else { "?" }
+        return .Some(http.ClientRequest.get("$endpoint${sep}title=${form_value(m.title)}&body=${form_value(m.line)}&group=${form_value(group)}&sound=${form_value(sound)}&url=${form_value(m.link)}"))
+    }
+    if kind == "bitrix24" {
+        let base = s.get("webhook_url") ?? return .None
+        let user = s.get("user_id") ?? return .None
+        let color = if up { "#67b518" } else if testing { "#2fc6f6" } else { "#b73419" }
+        let title = "[B]${m.title}[/B]"
+        return .Some(provider_form(provider_join(base, "im.notify.system.add.json"), "USER_ID=${form_value(user)}&MESSAGE=${form_value(title)}&ATTACH%5BCOLOR%5D=${form_value(color)}&ATTACH%5BBLOCKS%5D%5B0%5D%5BMESSAGE%5D=${form_value(body)}"))
+    }
+    if kind == "brevo" { return af_brevo(s, m) }
+    if kind == "call_me_bot" {
+        let endpoint = s.get("endpoint") ?? return .None
+        let url = endpoint.clone()
+        let pos = endpoint.find("?") ?? endpoint.len()
+        if pos < endpoint.len() {
+            url = endpoint[..pos].clone()
+            for (key, value) in http.Form.parse(endpoint[pos + 1..]) {
+                if key == "text" { continue }
+                url.push(if url.contains("?") { "&" } else { "?" })
+                url.push("${form_value(key)}=${form_value(value)}")
+            }
+        }
+        url.push(if url.contains("?") { "&" } else { "?" })
+        url.push("text=${form_value(provider_text(m))}")
+        return .Some(http.ClientRequest.get(url))
+    }
+    if kind == "clickup" {
+        let workspace = s.get("workspace_id") ?? return .None
+        let channel = s.get("channel_id") ?? return .None
+        let token = s.get("token") ?? return .None
+        let text = if s.lookup("disable_url") is .Some("true") { m.line.clone() } else { body.clone() }
+        let content = "**${m.title}**\n$text"
+        let url = "https://api.clickup.com/api/v3/workspaces/${af_path(workspace)}/chat/channels/${af_path(channel)}/messages"
+        let request = provider_json(url, "{\"type\":\"message\",\"content\":${std.json.encode(content)},\"content_format\":\"text/md\"}")
+        request.headers.append("Authorization", token) ?? return .None
+        return .Some(move request)
+    }
+    if kind == "evolution" {
+        let base = s.get("server_url") ?? return .None
+        let instance = s.get("instance_name") ?? return .None
+        let recipient = s.get("recipient") ?? return .None
+        let token = s.get("auth_token") ?? return .None
+        let url = provider_join(base, "message/sendText/${af_path(instance)}")
+        let request = provider_json(url, "{\"number\":${std.json.encode(recipient)},\"text\":${std.json.encode(provider_text(m))}}")
+        request.headers.append("apikey", token) ?? return .None
+        request.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move request)
+    }
+    if kind == "flashduty" {
+        let key = s.get("integration_key") ?? return .None
+        let url = if key.starts_with("https://") || key.starts_with("http://") { key.clone() } else { "https://api.flashcat.cloud/event/push/alert/standard?integration_key=${form_value(key)}" }
+        let status = if up { "Ok" } else { s.get("severity") ?? "Warning" }
+        let labels = "{\"source\":\"Vesper\""
+        if !testing { labels.push(",\"resource\":${std.json.encode(m.id)},\"check\":${std.json.encode(monitor)}") }
+        labels.push("}")
+        return .Some(provider_json(url, "{\"title_rule\":${std.json.encode(af_truncate(m.title, 512))},\"description\":${std.json.encode(af_truncate(body, 2048))},\"event_status\":${std.json.encode(status)},\"alert_key\":${std.json.encode(dedup)},\"labels\":$labels}"))
+    }
+    if kind == "flowtriq" {
+        let url = s.get("webhook_url") ?? return .None
+        let status = if testing { "info" } else { m.status.clone() }
+        let request = provider_json(url, "{\"source\":\"vesper\",\"status\":${std.json.encode(status)},\"monitor\":${std.json.encode(monitor)},\"msg\":${std.json.encode(provider_text(m))}}")
+        if s.lookup("api_key") is .Some(key) { request.headers.append("X-API-Key", key) ?? return .None }
+        return .Some(move request)
+    }
+    if kind == "fluxer" {
+        let url = s.get("webhook_url") ?? return .None
+        let user = s.get("username") ?? "Vesper"
+        let format = s.get("message_format") ?? "normal"
+        let data = "{\"username\":${std.json.encode(user)}"
+        if format == "minimalist" {
+            let emoji = if up { "🟢" } else if testing { "🧪" } else { "🔴" }
+            let content = af_truncate("$emoji ${provider_text(m)}", 2000)
+            data.push(",\"content\":${std.json.encode(content)}")
+        } else if format == "normal" {
+            let color: u64 = if up { 0x00ff00 } else if testing { 0x5865f2 } else { 0xff0000 }
+            data.push(",\"embeds\":[{\"title\":${std.json.encode(af_truncate(m.title, 256))},\"description\":${std.json.encode(af_truncate(m.line, 4096))},\"url\":${std.json.encode(m.link)},\"color\":$color,\"timestamp\":${std.json.encode(m.at)}}]")
+            if s.lookup("prefix_message") is .Some(prefix) { data.push(",\"content\":${std.json.encode(prefix)}") }
+        } else { return .None }
+        data.push("}")
+        return .Some(provider_json(url, data))
+    }
+    if kind == "dingding" || kind == "feishu" { return af_robot(s, m, kind) }
+    af_sms(s, m, kind)
+}

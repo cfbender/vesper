@@ -1,0 +1,105 @@
+namespace native
+
+@derive(std.Json) priv struct Liveness { status: str }
+@derive(std.Json) priv struct Csrf { token: str }
+@derive(std.Json) priv struct Message { message: str }
+@derive(std.Json) priv struct SilenceRequest { until: Option<str> }
+@derive(std.Json) priv struct AckRequest { acknowledged: bool }
+priv struct Replacement { services: Vec<Service>, source: str }
+
+priv fn revision(source: str) -> str needs { OpenSSL } {
+    let digest = sha256(std.bytes.of_str(source))
+    let value = ""
+    std.enc.push_hex(mut value, digest, 32)
+    move value
+}
+
+priv fn reload(mut api: Api) -> bool needs { OpenSSL, std.sys.Fs } {
+    let source = load_source(api.filename) ?? { api.error = "Could not read configuration"; return false }
+    api.error = ""
+    if source == api.source { api.pending = .None; return true }
+    let checks = config(source, api.local) ?? { api.error = "Invalid configuration, keeping previous settings"; return false }
+    api.pending = .Some(Replacement { services: group(checks), source: move source })
+    true
+}
+
+priv fn update_config(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>) needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if api.pending.is_none() && now >= api.next_read {
+        api.next_read = now + 2000000000
+        let _ = reload(mut api)
+    }
+    // Old job indices are only meaningful until the replacement becomes active.
+    if api.pending.is_none() || api.app.busy.contains(true) { return }
+    for actions in api.app.actions { if !actions.is_empty() { return } }
+    let .Some(next) = api.pending else { return }
+    let ready = std.sync.Shared.with_mutex<str, bool>(store, |mut path: str| -> bool { reconcile_incidents(path, next.services, false) ?? false })
+    if !ready { api.error = "Could not reconcile incidents"; api.pending = .None; return }
+    let app = dashboard(next.services)
+    for i in 0..next.services.len() {
+        for j in 0..api.services.len() {
+            if next.services[i].id != api.services[j].id { continue }
+            for check in next.services[i].checks {
+                if check.kind != "push" || check.paused || !check.enabled { continue }
+                for old in api.services[j].checks {
+                    if old.key == check.key && old.kind == "push" && !old.paused && old.enabled && old.interval == check.interval && old.grace == check.grace {
+                        app.samples[i].due[check.position] = api.app.samples[j].due[old.position]
+                    }
+                }
+            }
+        }
+        // Load persisted readings even when every check is waiting for its producer.
+        app.actions[i].push(.Scheduled)
+    }
+    api.services = next.services.clone()
+    api.source = next.source.clone()
+    api.revision = revision(api.source)
+    api.app = move app
+    api.pending = .None
+}
+
+priv fn manage(mut api: Api, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { std.sys.Clock } {
+    for i in 0..api.services.len() {
+        let root = "/api/services/${api.services[i].id}"
+        let sample = api.app.samples[i]
+        let action = Action.Recheck
+        if path == "$root/silence" {
+            let body = http.body_value<SilenceRequest>(req, rx) ?? return http.Response.status(400)
+            action = .Resume
+            if body.until is .Some(text) {
+                let t = std.time.parse_rfc3339(text) ?? return http.Response.status(400)
+                let end = t.ns / 1000000000
+                let now = std.sys.Clock.wall().ns / 1000000000
+                if end <= now || end > now + 2592000 { return http.Response.status(400) }
+                action = .Until(end)
+            }
+        } else if sample.open && path == "/api/incidents/${sample.outage}/acknowledge" {
+            let body = http.body_value<AckRequest>(req, rx) ?? return http.Response.status(400)
+            action = if body.acknowledged { .Acknowledge } else { .Unacknowledge }
+        } else if path != "$root/recheck" { continue }
+        if api.app.actions[i].len() >= 64 { return http.Response.status(503) }
+        api.app.actions[i].push(action)
+        return http.Response.json(200, Message { message: "Action queued" })
+    }
+    http.Response.status(404)
+}
+
+priv fn static_asset(path: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let page = path == "/" || path == "/settings" || path == "/incidents" || path.starts_with("/incidents/") || path.starts_with("/services/") || path.starts_with("/machines/")
+    let file = if page { "/index.html" } else if path == "/wasm/" { "/assets/wasm/index.html" } else { path.clone() }
+    if file.contains("..") || file.contains("\\") || file.contains("%") { return http.Response.status(404) }
+    if !(file == "/index.html" || file == "/favicon.svg" || file.starts_with("/assets/") || file.starts_with("/icons/")) { return http.Response.status(404) }
+    let ext = file.split(".")
+    let mime = if file == "/icons/dashboard/LICENSE" || file == "/icons/dashboard/NOTICE.md" {
+        "text/plain; charset=utf-8"
+    } else { match ext[ext.len() - 1] {
+        "html" => "text/html; charset=utf-8", "css" => "text/css", "js" => "text/javascript",
+        "svg" => "image/svg+xml", "png" => "image/png", "webp" => "image/webp", "json" => "application/json",
+        "woff2" => "font/woff2", "wasm" => "application/wasm", _ => return http.Response.status(404)
+    } }
+    let dir = std.os.env("VESPER_STATIC_DIR") ?? "web/dist"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir$file", 16777216) ?? return http.Response.status(404)
+    let response = http.Response.bytes(200, bytes.into_vec())
+    response.content_type = mime
+    move response
+}

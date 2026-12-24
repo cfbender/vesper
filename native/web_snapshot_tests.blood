@@ -1,0 +1,87 @@
+namespace native
+
+test "web snapshot bounds history and shows only public configuration and evidence" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let source = single_check("url: 'http://10.1.2.129/private-target', body_contains: private-matcher")
+        let checks = config("notifications: {dashboard_url: 'https://example.org', channels: {ops: {kind: webhook, url: 'https://example.org/private-hook', authorization: {env: SECRET_NAME}}}}\n$source", false)?
+        checks[0].site = "west"
+        checks[0].description = "Readiness"
+        checks[0].windows = [Window { start: 60, end: 120, weekly: false }]
+        let db = bsqlite.Database.open_rw("/snapshot")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        for i in 1..62 {
+            let n = i.to_i64()
+            append_sample(mut db, checks[0], Observation { at: n, code: 200, pass: true, ms: n, message: "ok" }, false)?
+        }
+        let _ = db.exec("INSERT INTO silences VALUES('lab/api',100); COMMIT")?
+        let data = WebSnapshot { generated_at: stamp(62), started_at: stamp(0), config_revision: "revision", config_writable: false }
+        snapshot_data(group(checks), "/snapshot", 62, mut data)?
+        assert data.machines.len() == 1 && data.machines[0].health == "healthy" && data.machines[0].site == "west"
+        let service = data.machines[0].services[0]
+        assert service.maintenance && service.description == "Readiness" && (service.silenced_until ?? "") == stamp(100)
+        let check = service.checks[0]
+        assert check.id == "lab/api/ready" && check.policy.failure_threshold == 3 && check.successes == 61
+        assert check.history.len() == 60 && check.history[0].at == stamp(2) && check.history[59].latency_ms == 61
+        assert data.notifications[0].id == "ops" && data.notifications[0].kind_name == "Webhook"
+        let api = Api { services: group(checks), app: Dashboard { configs: [], samples: [], busy: [], actions: [] }, host: "localhost",
+            filename: "/config.yaml", source, local: false, csrf: "private-csrf", started: stamp(0), revision: "rev", writable: true }
+        let response = web_snapshot(api, "/snapshot")
+        assert response.status == 200
+        if response.body is .Text(json) {
+            assert json.contains("\"config_error\":null") && json.contains("\"config_revision\":\"rev\"") && json.contains("\"config_writable\":true")
+            assert !json.contains("private-") && !json.contains("SECRET_NAME")
+        } else { assert false }
+    }
+}
+
+test "web snapshot orders open outages before resolved and preserves overlap, acknowledgement and delivery" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        checks[0].depends = ["lab/router"]
+        checks[0].channels = Notifications { enabled: true, channels: [NotificationChannel { id: "mail", kind: "smtp" }] }
+        checks[0].failures = 1
+        let db = bsqlite.Database.open_rw("/snapshot")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        append_sample(mut db, checks[0], Observation { at: 10, code: 503, pass: false, message: "HTTP 503" }, false)?
+        let _ = db.exec("""
+            INSERT INTO outages VALUES(1,'lab/api','1970-01-01T00:00:10Z',NULL);
+            INSERT INTO outages VALUES(2,'lab/router','1970-01-01T00:00:12Z','1970-01-01T00:00:15Z');
+            INSERT INTO acknowledgements VALUES(1);
+            INSERT INTO acknowledgements_at VALUES(1,16);
+            INSERT INTO alerts VALUES(1,0,'Down',1);
+            COMMIT;
+            """)?
+        let data = WebSnapshot { generated_at: stamp(18), started_at: stamp(0), config_revision: "revision", config_writable: false }
+        snapshot_data(group(checks), "/snapshot", 18, mut data)?
+        assert data.machines[0].health == "down" && data.machines[0].services[0].checks[0].failures == 1
+        assert data.incidents.len() == 2 && data.incidents[1].resolved_at.is_some()
+        let incident = data.incidents[0]
+        assert incident.id == 1 && (incident.correlated_with ?? "") == "lab/router" && (incident.acknowledged_at ?? "") == stamp(16)
+        assert incident.events[0].at == stamp(10) && incident.events[incident.events.len() - 1].message == "Acknowledged"
+        assert incident.events[1].at == stamp(12) && incident.events[2].at == stamp(15)
+        assert incident.notification_state == "outage sent" && data.notifications[0].status.contains("accepted")
+        let stale = web_service(mut db, group(checks)[0], 101, true)?
+        assert stale.health == "stale"
+    }
+}
+
+test "web snapshot push deadline is not a sample and paused checks keep history" {
+    provide { OpenSSL, std.sys.MemFs } {
+        let checks = config(single_check("kind: push, token: {env: PUSH_KEY}"), false)?
+        let db = bsqlite.Database.open_rw("/snapshot")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        let empty = web_check(mut db, checks[0], 1)?
+        assert empty.health == "unknown" && empty.last_checked.is_none() && empty.history.is_empty()
+        append_sample(mut db, checks[0], Observation { at: 2, code: 2, pass: true, message: "ok" }, false)?
+        append_sample(mut db, checks[0], Observation { at: 400, code: -3, pass: false, message: "missing" }, false)?
+        let missed = web_check(mut db, checks[0], 401)?
+        assert missed.history.len() == 1 && missed.latency_ms.is_none() && (missed.last_checked ?? "") == stamp(2)
+        assert missed.health == "down" && missed.message == "missing" && missed.failures == 1 && missed.successes == 0
+        checks[0].paused = true
+        let paused = web_check(mut db, checks[0], 402)?
+        assert paused.health == "paused" && paused.history.len() == 1
+    }
+}

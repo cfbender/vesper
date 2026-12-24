@@ -1,0 +1,34 @@
+namespace native
+
+test "a channel gets one durable summary while on-call incidents stay independent" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let services = group(config("""
+            machines:
+              lab:
+                services:
+                  one: {checks: {live: {kind: push, token: {env: FIRST}}}}
+                  two: {checks: {live: {kind: push, token: {env: SECOND}}}}
+            """, false)?)
+        let samples: Vec<Snapshot> = []
+        for service in services {
+            let bad = Observation { at: 100, code: -2, pass: false, message: "private evidence" }
+            let (s, _) = record(service, "/batch", [.Some(bad)], .Scheduled, 0)?
+            samples.push(move s)
+        }
+        let round = NotificationRound { services, samples, busy: [false, false], revision: "a" }
+        let channel = NotificationChannel { id: "first", kind: "webhook" }
+        let batch = digest("/batch", round, channel, 100)?
+        assert batch.alerts.len() == 2
+        let msg = digest_message(batch, "https://demo.example", 100)
+        assert msg.line.contains("lab/one") && msg.line.contains("lab/two") && !msg.line.contains("private evidence")
+        assert msg.link == "https://demo.example/incidents"
+        assert !save_digest("/batch", 0, batch.alerts, .Transient, 100, "a")?
+        assert digest("/batch", round, channel, 104)?.alerts.is_empty()
+        assert digest("/batch", round, channel, 105)?.alerts.len() == 2
+        assert save_digest("/batch", 0, batch.alerts, .Accepted, 105, "a")?
+        assert digest("/batch", round, channel, 106)?.alerts.is_empty()
+        let pager = NotificationChannel { id: "second", kind: "pagerduty", per_incident: true }
+        let single = digest("/batch", round, pager, 106)?
+        assert single.alerts.len() == 1 && digest_message(single, "", 106).incident > 0
+    }
+}

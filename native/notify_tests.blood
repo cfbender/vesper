@@ -1,0 +1,140 @@
+namespace native
+
+priv fn notification_fixture(source: str) -> Option<Notifications> {
+    let d = yaml.parse_with(source, yaml.Options.default()) ?? return .None
+    let root = d.root_id() ?? return .None
+    try parse_notifications(d, root)
+}
+
+test "notification settings retain channel IDs and secret references, including legacy Telegram" {
+    let modern = notification_fixture("""
+        notifications:
+          dashboard_url: https://status.invalid/
+          reminder_seconds: 60
+          channels:
+            ops: {kind: telegram, bot_token: {env: BOT}, chat_id: {file: chat}, silent: true}
+            relay: {kind: smtp, host: relay.invalid, from: 'Monitor <m@example.invalid>', to: [a@example.invalid, b@example.invalid]}
+        """) ?? Notifications {}
+    assert modern.enabled && modern.channels.len() == 2 && modern.reminder_seconds == 60
+    assert modern.channels[0].id == "ops" && modern.channels[0].refs.get("bot_token")? == "env:BOT"
+    assert modern.channels[1].values.get("to")? == "a@example.invalid, b@example.invalid"
+    let legacy = notification_fixture("telegram: {dashboard_url: 'https://status.invalid', bot_token: {env: BOT}, chat_id: {file: chat}}") ?? Notifications {}
+    assert legacy.enabled && legacy.channels[0].id == "telegram"
+    assert notification_fixture("telegram: {}\nnotifications: {}").is_none()
+}
+
+test "invalid credentials and notification settings fail closed" {
+    for settings in [
+        "kind: webhook, url: 'https://user@hook.invalid/'",
+        "kind: webhook, url: 'https://hook.invalid/', authorization: literal",
+        "kind: webhook, url: 'https://hook.invalid/', typo: 1",
+        "kind: smtp, host: relay.invalid, from: a@example.invalid, to: [], port: 65536",
+        "kind: smtp, host: relay.invalid, from: a@example.invalid, to: b@example.invalid, security: none, username: user, password: {env: PASS}",
+        "kind: telegram, bot_token: literal, chat_id: {env: CHAT}",
+        "kind: telegram, bot_token: {env: BOT}, chat_id: {file: ../chat}",
+        "kind: telegram, bot_token: {env: BOT}, chat_id: {env: CHAT}, silent: yes",
+        "kind: discord, webhook_url: 'https://hook.invalid'",
+        "kind: ntfy, topic: news, priority: 6",
+        "kind: unknown",
+    ] {
+        assert notification_fixture("notifications: {dashboard_url: 'https://status.invalid', channels: {ops: {$settings}}}").is_none()
+    }
+    assert !valid_setting("bot_token", "123/../path") && !valid_setting("authorization", "bad\r\nX: extra")
+    assert mailbox("a@example.invalid\r\nBcc: extra@example.invalid").is_none()
+}
+
+test "catalog aliases retain defaults, typed lists and deferred credentials" {
+    provide { OpenSSL } {
+        let n = notification_fixture("""
+            notifications:
+              dashboard_url: https://status.invalid
+              channels:
+                chat: {kind: messenger_360, auth_token: {env: TOKEN}, recipients: [123, '456']}
+                other: {kind: 360messenger, auth_token: {env: TOKEN}, recipients: {file: contacts}}
+            """) ?? Notifications {}
+        assert n.channels.len() == 2
+        let chat = n.channels[0]
+        assert chat.kind == "360messenger" && chat.values.get("recipient_type")? == "phone"
+        assert chat.refs.get("auth_token")? == "env:TOKEN" && !chat.values.contains("auth_token")
+        assert chat.values.get("recipients")? == "123,456"
+        assert n.channels[1].refs.get("recipients")? == "file:contacts"
+        let settings = chat.values.clone()
+        settings.insert("auth_token", "example")
+        let m = NotificationMessage { id: "api", title: "Alert", line: "Down", link: "link", status: "down", at: "now" }
+        let plan = notification_plan(settings, m, chat.kind) ?? []
+        assert plan.len() == 2
+        if plan[1].body is .Json { data } { assert data.contains("456") && !data.contains("123") } else { assert false }
+    }
+}
+
+test "Graph token and mail requests use separate origins and encoded path segments" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "api", title: "Alert", line: "Down", link: "link", status: "down", at: "now" }
+        let s = Map.new<str, str>()
+        s.insert("client_id", "example")
+        s.insert("client_secret", "example")
+        s.insert("tenant_id", "example/test")
+        s.insert("mailbox", "alerts@example.invalid")
+        s.insert("to", "one@example.invalid;two@example.invalid")
+        let plan = notification_plan(s, m, "microsoft_graph") ?? []
+        assert plan.len() == 2
+        assert plan[0].url == "https://login.microsoftonline.com/example%2Ftest/oauth2/v2.0/token"
+        assert plan[1].url == "https://graph.microsoft.com/v1.0/users/alerts%40example.invalid/sendMail"
+        if plan[1].body is .Json { data } {
+            let _ = std.json.format_pretty(data)?
+            assert data.contains("one@example.invalid") && data.contains("two@example.invalid") && !data.contains("client_secret")
+        } else { assert false }
+    }
+}
+
+test "provider response codes override successful HTTP status and preserve throttling" {
+    let s = Map.new<str, str>()
+    let r = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"Code\":\"Throttling.User\"}") }
+    assert notification_verdict("aliyun_sms", s, r) is .RetryAfter(60)
+    r.body = std.bytes.of_str("{\"Code\":\"InvalidParameter\"}")
+    assert notification_verdict("aliyun_sms", s, r) is .Rejected
+    r.body = std.bytes.of_str("{\"Code\":\"OK\"}")
+    assert notification_verdict("aliyun_sms", s, r) is .Accepted
+    r.status = 429
+    r.body = std.bytes.of_str("{\"retry_after_ms\":1001}")
+    assert notification_verdict("matrix", s, r) is .RetryAfter(2)
+}
+
+test "response classification honors Telegram API errors and retry intervals" {
+    let settings = Map.new<str, str>()
+    let response = http.ClientResponse { status: 200, body: std.bytes.of_str("{}") }
+    assert notification_verdict("webhook", settings, response) is .Accepted
+    assert notification_verdict("telegram", settings, response) is .Transient
+    response.body = std.bytes.of_str("{\"ok\":true}")
+    assert notification_verdict("telegram", settings, response) is .Accepted
+    response.body = std.bytes.of_str("{\"ok\":false,\"error_code\":429,\"parameters\":{\"retry_after\":172800}}")
+    assert notification_verdict("telegram", settings, response) is .RetryAfter(172800)
+    response.status = 401
+    assert notification_verdict("webhook", settings, response) is .Rejected
+    response.status = 503
+    assert notification_verdict("webhook", settings, response) is .Transient
+    assert form_value("a&b c+!") == "a%26b+c%2B%21"
+}
+
+test "chat and incident payloads escape user text and remain valid JSON" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "lab/api", title: "Vesper: Down", line: "Lab \"api\" & <ops>", link: "https://status.invalid/incidents", status: "down", at: "2026-01-01T00:00:00Z" }
+        let s = Map.new<str, str>()
+        s.insert("topic", "alerts")
+        s.insert("webhook_url", "https://hook.invalid/")
+        s.insert("rich_message", "true")
+        s.insert("integration_key", "example")
+        s.insert("bot_token", "123:example")
+        s.insert("chat_id", "demo")
+        s.insert("url", "https://hook.invalid/")
+        for kind in ["ntfy", "slack", "discord", "pagerduty", "telegram", "webhook"] {
+            let request = notification_request(s, m, kind) ?? http.ClientRequest.post("")
+            assert !request.url.is_empty()
+            if request.body is .Json { data } {
+                let _ = std.json.format_pretty(data)?
+                if kind == "slack" { assert data.contains("&lt;ops&gt;") }
+                if kind == "discord" { assert data.contains("allowed_mentions") }
+            } else { assert false }
+        }
+    }
+}

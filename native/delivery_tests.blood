@@ -1,0 +1,106 @@
+namespace native
+
+test "delivery retries only failures and reminders follow accepted timestamps" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        checks[0].kind = "push"
+        checks[0].channels = Notifications { enabled: true, reminder_seconds: 60, channels: [
+            NotificationChannel { id: "first", kind: "webhook" }, NotificationChannel { id: "second", kind: "webhook" }] }
+        let services = group(checks)
+        let service = services[0]
+        let bad = Observation { at: 100, code: -2, pass: false, message: "failed" }
+        let (s, initial) = record(service, "/delivery", [.Some(bad)], .Scheduled, 0)?
+        let alerts = initial ?? []
+        assert alerts.len() == 2 && alerts[0].event == "Down"
+        assert !save_alert("/delivery", 0, alerts[0], .Transient, 100, "v")?
+        assert !save_alert("/delivery", 0, alerts[1], .Accepted, 100, "v")?
+        let db = bsqlite.Database.open_rw("/delivery")?
+        defer bsqlite.Database.close(move db)
+        assert pending_alerts(mut db, service, s, 0, 104)? is .None
+        let retry = pending_alerts(mut db, service, s, 0, 105)? ?? []
+        assert retry.len() == 1 && retry[0].index == 0
+        assert !save_alert("/delivery", 0, retry[0], .Transient, 105, "v")?
+        assert pending_alerts(mut db, service, s, 0, 114)? is .None
+        let due = pending_alerts(mut db, service, s, 0, 115)? ?? []
+        assert due.len() == 1 && save_alert("/delivery", 0, due[0], .Accepted, 115, "v")?
+        assert pending_alerts(mut db, service, s, 0, 159)? is .None
+        let reminder = pending_alerts(mut db, service, s, 0, 160)? ?? []
+        assert reminder.len() == 1 && reminder[0].index == 1 && reminder[0].event == "Reminder"
+        assert save_alert("/delivery", 0, reminder[0], .Accepted, 160, "v")?
+        assert pending_alerts(mut db, service, s, 0, 174)? is .None
+        s.acknowledged = true
+        assert pending_alerts(mut db, service, s, 0, 300)? is .None
+    }
+}
+
+test "delivery resumes after silence and recovers only destinations that accepted Down" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        checks[0].kind = "push"
+        checks[0].channels = Notifications { enabled: true, channels: [
+            NotificationChannel { id: "ops", kind: "webhook" }, NotificationChannel { id: "backup", kind: "webhook" }] }
+        checks[0].channels.channels[0].values.insert("url", "https://example.invalid/private")
+        let services = group(checks)
+        let service = services[0].clone()
+        let bad = Observation { at: 100, code: -2, pass: false, message: "failed" }
+        let (_, quiet) = record(service, "/resume", [.Some(bad)], .Silence, 0)?
+        assert quiet is .None
+        let (_, initial) = record(service, "/resume", [.None], .Resume, 0)?
+        let alerts = initial ?? []
+        assert alerts.len() == 2 && !alerts[0].recipient.contains("private")
+        assert save_alert("/resume", 0, alerts[0], .Accepted, 100, "v")?
+        assert !save_alert("/resume", 0, alerts[1], .Transient, 100, "v")?
+        let up = Observation { at: 200, code: 2, pass: true, message: "ok" }
+        let (s, held) = record(service, "/resume", [.Some(up)], .Silence, 0)?
+        assert !s.open && held is .None
+        service.checks[0].channels.channels[0].values.insert("url", "https://example.invalid/new")
+        let (_, changed) = record(service, "/resume", [.None], .Resume, 0)?
+        assert changed is .None
+        service.checks[0].channels.channels[0].values.insert("url", "https://example.invalid/private")
+        service.checks[0].channels.channels[0].values.insert("authorization", "rotated")
+        let (_, resumed) = record(service, "/resume", [.None], .Scheduled, 0)?
+        let recovery = resumed ?? []
+        assert recovery.len() == 1 && recovery[0].index == 0 && recovery[0].event == "Recovered"
+        assert save_alert("/resume", 0, recovery[0], .Accepted, 201, "v")?
+        let (_, again) = record(service, "/resume", [.None], .Scheduled, 0)?
+        assert again is .None
+    }
+}
+
+test "delivery rate limits survive reload while rejection blocks only the same revision" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let source = "notifications: {dashboard_url: 'https://example.invalid', channels: {ops: {kind: webhook, url: 'https://example.invalid/hook'}}}\n${single_check("url: 'http://10.1.2.129/'")}"
+        let checks = config(source, false)?
+        checks[0].kind = "push"
+        let services = group(checks)
+        let service = services[0].clone()
+        let version = service.checks[0].channels.revision
+        assert version == revision(source)
+        let bad = Observation { at: 100, code: -2, pass: false, message: "failed" }
+        let (s, initial) = record(service, "/limits", [.Some(bad)], .Scheduled, 0)?
+        let alerts = initial ?? []
+        assert alerts.len() == 1
+        let alert = alerts[0]
+        assert !save_alert("/limits", 0, alert, .RetryAfter(172800), 100, version)?
+        assert test_delay("/limits", alert.recipient, 101)? == 172799
+        let db = bsqlite.Database.open_rw("/limits")?
+        defer bsqlite.Database.close(move db)
+        service.checks[0].channels.revision = "new"
+        assert pending_alerts(mut db, service, s, 0, 172899)? is .None
+        assert pending_alerts(mut db, service, s, 0, 172900)? is .Some(_)
+        assert !save_alert("/limits", 0, alert, .Rejected, 172900, "new")?
+        assert pending_alerts(mut db, service, s, 0, 999999)? is .None
+        service.checks[0].channels.revision = "changed"
+        assert pending_alerts(mut db, service, s, 0, 172901)? is .Some(_)
+        service.checks[0].channels.revision = "new"
+        assert test_delay("/limits", alert.recipient, 172901)? == 0
+        save_test_outcome("/limits", alert.recipient, .Accepted, 172901, "new")?
+        let retry = pending_alerts(mut db, service, s, 0, 172901)? ?? []
+        assert retry.len() == 1 && retry[0].event == "Down"
+        save_test_outcome("/limits", alert.recipient, .Transient, 172902, "new")?
+        assert pending_alerts(mut db, service, s, 0, 172902)? is .Some(_)
+        save_test_outcome("/limits", alert.recipient, .RetryAfter(std.u64.MAX), 172903, "new")?
+        assert test_delay("/limits", alert.recipient, 172903)? == 253402300799 - 172903
+        assert pending_alerts(mut db, service, s, 0, 999999)? is .None
+    }
+}

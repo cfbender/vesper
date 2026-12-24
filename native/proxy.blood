@@ -1,0 +1,77 @@
+namespace native
+
+priv struct Listener { bind: u32 = 0x7f000001, authority: str = "", peers: Vec<Cidr> = [], server: bool = false }
+
+priv fn listener_policy(address: str, public_url: str, proxies: str) -> Option<Listener> {
+    let .Some(.V4 { addr }) = http.parse_ip(address) else { return .None }
+    if public_url.is_empty() && proxies.is_empty() && addr == 0x7f000001 { return .Some(Listener {}) }
+    let url = http.parse_url(public_url) ?? return .None
+    if !(url.scheme is .Https) || !valid_probe_host(url.host) { return .None }
+    let authority = if url.port == 443 { url.host.clone() } else { "${url.host}:${url.port}" }
+    if public_url != "https://$authority" && public_url != "https://$authority/" { return .None }
+    let peers: Vec<Cidr> = []
+    for raw in proxies.split(",") {
+        let parts = raw.trim().split("/")
+        if parts.len() != 2 { return .None }
+        let .Some(.V4 { addr: ip }) = http.parse_ip(parts[0]) else { return .None }
+        let bits = std.num.parse_u64(parts[1]) ?? return .None
+        if bits == 0 || bits > 32 { return .None }
+        peers.push(Cidr { ip: .V4 { addr: ip }, bits })
+    }
+    if peers.is_empty() { return .None }
+    .Some(Listener { bind: addr, authority, peers: move peers })
+}
+
+// The HTTP package does not pass peer metadata to handlers. Filter the actual
+// socket before HTTP parsing, never a client-supplied forwarding header.
+priv layer TrustedPeers(peers: Vec<Cidr>, public: std.sync.Channel<i32>): std.sys.Net needs { std.sys.Net, std.os.Libc } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        if peers.is_empty() { return move fd }
+        let peer: Option<u32> = try std.os.peer_addr(fd)
+        if peer is .Some(addr) {
+            for p in peers {
+                if p.ip is .V4 { addr: base } && addr.to_u64() >> (32 - p.bits) == base.to_u64() >> (32 - p.bits) { return move fd }
+            }
+        }
+        let raw = std.os.into_raw(move fd)
+        if public.try_send(raw) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    ..
+}
+
+// Untrusted sockets never enter the management reactor. A bounded worker
+// serves only liveness, including Docker's loopback health check.
+priv fn public_request(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let rx = std.bytes.Bytes.new()
+    let scan = 0u64
+    let deadline = std.sys.Clock.now() + 250000000
+    while rx.len() < 8192 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { return }
+        if std.sys.Net.recv_upto(fd, mut rx, 8192 - rx.len())? == 0 { return }
+        let parsed = http.next_head(rx.view_of(), mut scan)
+        if parsed is .More { continue }
+        let live = parsed is .Whole { head, .. } && head.method is .Get && std.slice.eq(http.path_bytes(rx.view_of(), head), b"/healthz")
+        let response = if live { http.Response.json(200, Liveness { status: "ok" }) } else { http.Response.json(403, EditorError { error: "Access denied" }) }
+        let date = http.DateCache.new()
+        let tx = std.bytes.Bytes.new()
+        http.write_response(mut tx, move response, date.now().date, true, .Full)
+        std.sys.Net.send(fd, tx.view_of())?
+        return
+    }
+}
+
+priv fn public_loop(public: std.sync.Channel<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let raw = public.recv() ?? return
+        let fd = std.os.from_raw(raw)
+        public_request(fd) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}

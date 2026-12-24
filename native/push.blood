@@ -1,0 +1,57 @@
+namespace native
+
+priv fn dependencies(d: yaml.Doc, service: yaml.NodeId) -> Vec<str> fails { InvalidConfig } {
+    let .Some(list) = d.get(service, "depends_on") else { return [] }
+    if !(d.kind(list) is .Seq) { fail InvalidConfig {} }
+    let result: Vec<str> = []
+    for i in 0..d.child_count(list) {
+        let .Some(node) = d.at(list, i) else { fail InvalidConfig {} }
+        let id = scalar(d, node)?
+        if result.contains(id) { fail InvalidConfig {} }
+        result.push(move id)
+    }
+    move result
+}
+
+priv fn resolve_dependencies(mut checks: Vec<Config>) fails { InvalidConfig } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..checks.len() { index.insert(checks[i].id.clone(), i) }
+    for i in 0..checks.len() {
+        let parents = checks[i].direct.clone()
+        let j = 0u64
+        while j < parents.len() {
+            if parents[j] == checks[i].id { fail InvalidConfig {} }
+            let k = index.get(parents[j]) ?? fail InvalidConfig {}
+            for id in checks[k].direct { if !parents.contains(id) { parents.push(id.clone()) } }
+            j += 1
+        }
+        checks[i].depends = move parents
+    }
+}
+
+priv fn push_settings(d: yaml.Doc, node: yaml.NodeId) -> (str, u64, u64) fails { InvalidConfig } {
+    fields(d, node, ["kind", "name", "enabled", "token", "expected_interval_seconds", "grace_seconds"])?
+    let token = secret_reference(d, field(d, node, "token")?)?
+    let cadence = number(d, node, "expected_interval_seconds", 300, 604800)?
+    let grace = 60u64
+    if d.get(node, "grace_seconds") is .Some(g) {
+        let .Some(seconds) = d.as_u64(g) else { fail InvalidConfig {} }
+        if seconds > 604800 { fail InvalidConfig {} }
+        grace = seconds
+    }
+    (move token, cadence, grace)
+}
+
+priv fn heartbeat_observation(c: Config, action: Action, mut deadline: u64) -> Option<Observation> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let window = (c.interval + c.grace) * 1000000000
+    if action is .Heartbeat(index, healthy, at, received) && index == c.position {
+        deadline = if healthy { received + window } else { std.u64.MAX }
+        return .Some(Observation { at, code: if healthy { 2 } else { -2 }, pass: healthy,
+            message: if healthy { "Healthy heartbeat received" } else { "Producer reported unhealthy" } })
+    }
+    if deadline == 0 { deadline = now + window }
+    if now <= deadline { return .None }
+    deadline = std.u64.MAX
+    .Some(Observation { at: std.sys.Clock.wall().ns / 1000000000, code: -3, pass: false, message: "Heartbeat overdue" })
+}

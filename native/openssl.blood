@@ -1,0 +1,39 @@
+namespace native
+
+priv shareable extern service OpenSSL {
+    fn init() -> i32 = "vesper_ssl_init"
+    fn digest(kind: u32, key: [u8], data: [u8], mut out: [u8]) -> i32 = "vesper_ssl_digest"
+    fn equal(a: [u8], b: [u8]) -> i32 = "vesper_ssl_equal"
+    fn start(fd: i32, host: [u8], roots: [u8], remaining: u64) -> u64 = "vesper_ssl_start"
+    fn write(session: u64, data: [u8]) -> i32 = "vesper_ssl_write"
+    fn read(session: u64, mut dst: [u8]) -> i32 = "vesper_ssl_read"
+    fn finish(session: u64) = "vesper_ssl_finish"
+}
+
+priv fn sha256(data: [u8]) -> [u8; 32] needs { OpenSSL } {
+    let out = [0u8; 32]
+    assert OpenSSL.digest(0, b"", data, mut out) == 1
+    out
+}
+
+priv fn hmac256(key: [u8], data: [u8]) -> Option<[u8; 32]> needs { OpenSSL } {
+    let out = [0u8; 32]
+    if OpenSSL.digest(2, key, data, mut out) != 1 { return .None }
+    .Some(out)
+}
+
+priv fn hmac1(key: [u8], data: [u8]) -> Option<[u8; 20]> needs { OpenSSL } {
+    let out = [0u8; 20]
+    if OpenSSL.digest(1, key, data, mut out) != 1 { return .None }
+    .Some(out)
+}
+
+priv fn secure_equal(a: str, b: str) -> bool needs { OpenSSL } {
+    OpenSSL.equal(std.bytes.of_str(a), std.bytes.of_str(b)) == 1
+}
+
+priv fn secure_start(raw: i32, host: str, extra: str, deadline: u64) -> u64 needs { std.sys.Clock, OpenSSL } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0 }
+    OpenSSL.start(raw, std.bytes.of_str(host), std.bytes.of_str(extra), deadline - now)
+}
