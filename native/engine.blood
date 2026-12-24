@@ -3,10 +3,11 @@ namespace native
 @derive(Copy, Eq) priv enum Action { Scheduled, Recheck, Silence, Until(i64), Resume, Acknowledge, Unacknowledge, Heartbeat(u64, bool, i64, u64) }
 priv enum Job { Probe(Work), Resize(u64) }
 priv struct Work { index: u64, due: Vec<u64>, action: Action, service: Service, background_delivery: bool }
-priv struct Update { index: u64, sample: Option<Snapshot> }
+priv struct Batch { due: Vec<u64>, action: Action, observations: Vec<Option<Observation>> = [] }
+priv struct Update { index: u64, sample: Option<Snapshot> = .None, batch: Option<Batch> = .None }
 priv struct Observation { code: i64, pass: bool, message: str, ms: i64 = 0, at: i64 = 0, nanos: i64 = 0 }
 
-priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16) -> Option<Snapshot>
+priv fn collect_probes(service: Service, job: Work) -> Batch
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client } {
     let observations: Vec<Option<Observation>> = []
     let due = job.due.clone()
@@ -17,7 +18,7 @@ priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex
             due[i] = std.u64.MAX
             observations.push(.None)
         } else if c.kind == "push" {
-            observations.push(heartbeat_observation(c, job.action, mut due[i]))
+            observations.push(.None)
         } else if job.action == .Recheck || (job.action == .Scheduled && started >= due[i]) {
             let o = run_probe(c)
             let finished = std.sys.Clock.now()
@@ -29,13 +30,27 @@ priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex
             observations.push(.Some(move o))
         } else { observations.push(.None) }
     }
+    Batch { due: move due, action: job.action, observations: move observations }
+}
+
+// An active probe may have been in flight when a producer renewed its lease.
+// Evaluate push deadlines only at commit, against the latest scheduler state.
+priv fn evaluate_push(service: Service, current: Vec<u64>, mut batch: Batch) needs { std.sys.Clock } {
+    for i in 0..service.checks.len() {
+        let c = service.checks[i]
+        if c.kind != "push" || c.paused || !c.enabled { continue }
+        batch.due[i] = current[i]
+        batch.observations[i] = heartbeat_observation(c, batch.action, mut batch.due[i])
+    }
+}
+
+priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16) -> Option<Snapshot>
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client } {
     // Resolve once outside the database lock. The destination we mark must be
     // exactly the one used for transport, even if a secret rotates mid-flight.
     let current = service.clone()
     let n = service.checks[0].channels
-    if smtp == 0 && job.background_delivery {
-        current.checks[0].channels.channels = []
-    } else if smtp == 0 && service.checks[0].notifications && n.enabled {
+    if smtp == 0 && service.checks[0].notifications && n.enabled {
         current.checks[0].channels.channels = []
         for channel in n.channels {
             let .Some(values) = resolve_notification(channel) else { continue }
@@ -43,10 +58,10 @@ priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex
         }
     }
     let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut path: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
-        try record(current, path, observations, job.action, smtp)
+        try record(current, path, batch.observations, batch.action, smtp)
     })
     let .Some((s, pending)) = move saved else { return .None }
-    s.due = move due
+    s.due = move batch.due
     if pending is .Some(alerts) {
         let success = true
         for alert in alerts {
@@ -66,7 +81,7 @@ priv fn probe(service: Service, job: Work, store: std.sync.Shared<std.sync.Mutex
         }
         s.mail = delivery_status(smtp, success)
     }
-    if !job.background_delivery && smtp == 0 && service.checks[0].notifications && current.checks[0].channels.channels.len() < n.channels.len() { s.mail = "Delivery failed" }
+    if smtp == 0 && service.checks[0].notifications && current.checks[0].channels.channels.len() < n.channels.len() { s.mail = "Delivery failed" }
     .Some(move s)
 }
 
@@ -86,8 +101,14 @@ priv fn worker(count: u64, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u1
         let next = jobs.recv() ?? return 0
         if next is .Resize(size) { return size }
         let .Probe(job) = move next else { return 0 }
-        let sample = probe(job.service, job, store, smtp)
-        let _ = results.send(Update { index: job.index, sample: move sample })
+        let batch = collect_probes(job.service, job)
+        if job.background_delivery && smtp == 0 {
+            let _ = results.send(Update { index: job.index, batch: .Some(move batch) })
+        } else {
+            evaluate_push(job.service, job.due, mut batch)
+            let sample = record_foreground(job.service, move batch, store, smtp)
+            let _ = results.send(Update { index: job.index, sample: move sample })
+        }
     }
 }
 

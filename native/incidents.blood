@@ -8,7 +8,11 @@ priv fn reconcile_incidents(path: str, services: Vec<Service>, restart: bool) ->
     begin_store(mut db)?
     // Keep history, but never close an incident using pre-restart evidence.
     if restart {
-        let _ = db.exec("DELETE FROM suspect_services; INSERT OR IGNORE INTO stale_checks SELECT DISTINCT target FROM check_events;")?
+        let _ = db.exec("""
+            DELETE FROM suspect_services;
+            INSERT OR IGNORE INTO stale_checks SELECT DISTINCT target FROM check_events;
+            INSERT OR IGNORE INTO stale_checks SELECT DISTINCT target FROM samples;
+            """)?
     }
     let now = std.sys.Clock.wall().ns / 1000000000
     let rows = db.query("SELECT target FROM outages WHERE resolved IS NULL")?

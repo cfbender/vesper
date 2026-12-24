@@ -57,7 +57,7 @@ priv fn service_health(readings: Vec<Reading>, open: bool) -> str {
 priv fn append_sample(mut db: bsqlite.Database, c: Config, o: Observation, open: bool)
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key)]
-    let _ = db.exec_params("DELETE FROM stale_checks WHERE target=?", key.view_of())?
+    let restarted = db.exec_params("DELETE FROM stale_checks WHERE target=?", key.view_of())? > 0
     let prior = db.query_params("SELECT at, streak, down, health, definition FROM samples WHERE target=? ORDER BY id DESC LIMIT 1", key.view_of())?
     let definition = "${c.kind} ${c.ip.text()}:${c.port} ${c.url} ${c.expected} ${c.failures} ${c.recoveries} ${c.body}"
     let old = State {}
@@ -65,7 +65,7 @@ priv fn append_sample(mut db: bsqlite.Database, c: Config, o: Observation, open:
     if !prior.is_empty() {
         previous = string_cell(prior, 0, 3)?
         old.down = integer(prior, 0, 2)? == 1 && open
-        if (c.kind == "push" || integer(prior, 0, 0)? + c.stale.to_i64() >= o.at) && string_cell(prior, 0, 4)? == definition {
+        if !restarted && (c.kind == "push" || integer(prior, 0, 0)? + c.stale.to_i64() >= o.at) && string_cell(prior, 0, 4)? == definition {
             old.streak = integer(prior, 0, 1)?
         }
     }

@@ -1,5 +1,25 @@
 namespace native
 
+test "a restart resets both streaks without forgetting a confirmed outage" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let services = group(config(single_check("url: 'http://10.1.2.129/', failure_threshold: 2, recovery_threshold: 2"), false)?)
+        let bad = Observation { at: 1, code: 503, pass: false, message: "failed" }
+        let good = Observation { at: 2, code: 200, pass: true, message: "ok" }
+        let _ = record(services[0], "/streak", [.Some(bad.clone())], .Scheduled, 0)?
+        assert reconcile_incidents("/streak", services, true)?
+        let (suspect, _) = record(services[0], "/streak", [.Some(bad.clone())], .Scheduled, 0)?
+        assert !suspect.open && suspect.health == "Suspect"
+        let (down, _) = record(services[0], "/streak", [.Some(bad)], .Scheduled, 0)?
+        assert down.open
+        let _ = record(services[0], "/streak", [.Some(good.clone())], .Scheduled, 0)?
+        assert reconcile_incidents("/streak", services, true)?
+        let (recovering, _) = record(services[0], "/streak", [.Some(good.clone())], .Scheduled, 0)?
+        assert recovering.open && recovering.outage == down.outage && recovering.health == "Recovering"
+        let (healthy, _) = record(services[0], "/streak", [.Some(good)], .Scheduled, 0)?
+        assert !healthy.open && healthy.health == "Healthy"
+    }
+}
+
 test "a restart requires a new heartbeat even if the previous sample is young" {
     provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
         let services = group(config(single_check("kind: push, token: {env: TEST}"), false)?)

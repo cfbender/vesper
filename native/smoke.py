@@ -1,5 +1,7 @@
 """Black-box checks against a real HTTP fixture and independent SQLite reader."""
 import json
+import os
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -129,15 +131,17 @@ def daemon(directory, server):
     config = directory / 'daemon.yaml'
     db = directory / 'daemon.db'
     config.write_text(Path('demo.yaml').read_text().replace('18765', str(server.server_port))
-                      .replace('failure_threshold: 3', 'failure_threshold: 1'))
+                      .replace('failure_threshold: 3', 'failure_threshold: 1')
+                      .replace('          health: {kind: http, name: HTTP, url:',
+                               '          beat: {kind: push, token: {env: TEST_BEAT}}\n          health: {kind: http, name: HTTP, url:', 1))
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
 
-    def api(path, status=200, method='GET', **headers):
+    def api(path, status=200, method='GET', body=None, **headers):
         conn = HTTPConnection('127.0.0.1', port, timeout=1)
         try:
-            conn.request(method, path, headers=headers)
+            conn.request(method, path, body=body, headers=headers)
             response = conn.getresponse()
             assert response.status == status, (path, response.status)
             return response.read()
@@ -159,7 +163,8 @@ def daemon(directory, server):
     command = ['./native', 'daemon', str(config), str(db), str(port), '--local']
     root = '/native/v1/services/lab/media/'
     client = {'X-Vesper-Client': 'native'}
-    with subprocess.Popen(command) as process:
+    token = secrets.token_hex(24)
+    with subprocess.Popen(command, env=dict(os.environ, TEST_BEAT=token)) as process:
         try:
             assert server.started.wait(2)
             assert json.loads(api('/healthz')) == {'status': 'ok'}
@@ -170,6 +175,12 @@ def daemon(directory, server):
             api(root + 'acknowledge', 409, 'POST', **client)
             state = wait_for(lambda s: s['health'] == 'Pending')
             assert state['busy'][0] and 'body' not in state['services'][0]['checks'][0]
+            # A successful push must already be durable while the HTTP check is blocked.
+            receipt = api('/api/heartbeat/lab/media/beat', 200, 'POST', '{"healthy":true}',
+                          Authorization=f'Bearer {token}', **{'Content-Type': 'application/json'})
+            assert json.loads(receipt)['accepted']
+            with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as reader:
+                assert reader.execute("SELECT pass FROM samples WHERE target='lab/media/beat'").fetchall() == [(1,)]
             api(root + 'silence', 202, 'POST', **client)
             server.gate.set()
             wait_for(lambda s: s['open'] and s['silence'] > time.time())

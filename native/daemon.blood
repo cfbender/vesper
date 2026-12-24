@@ -24,7 +24,7 @@ priv fn service_view(s: Service) -> ServiceView {
 priv struct Api {
     app: Dashboard, host: str, services: Vec<Service>, source: str, filename: str, local: bool,
     started: str, revision: str, error: str = "", writable: bool, csrf: str,
-    next_read: u64 = 0, pending: Option<Replacement> = .None, proxied: bool = false,
+    next_read: u64 = 0, pending: Option<Replacement> = .None, proxied: bool = false, demo_mail: bool = false,
 }
 
 priv fn action_path(id: str, action: Action) -> str {
@@ -38,7 +38,32 @@ priv fn action_path(id: str, action: Action) -> str {
 @derive(std.Json) priv struct Heartbeat { healthy: bool }
 @derive(std.Json) priv struct Receipt { accepted: bool }
 
-priv fn heartbeat(mut api: Api, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+// Called with the API mutex held. Only the scheduler and heartbeat handler
+// publish daemon snapshots, in the same order as their SQLite commits.
+priv fn commit_batch(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, i: u64, move batch: Batch) -> bool
+    needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
+    let service = api.services[i].clone()
+    evaluate_push(service, api.app.samples[i].due, mut batch)
+    service.checks[0].channels.channels = []
+    let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut file: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+        try record(service, file, batch.observations, batch.action, 0)
+    })
+    let .Some((sample, _)) = move saved else { return false }
+    sample.due = move batch.due
+    api.app.samples[i] = move sample
+    true
+}
+
+priv fn recheck_dependents(mut api: Api, i: u64) {
+    if api.pending.is_some() { return }
+    for j in 0..api.services.len() {
+        if api.services[j].checks[0].depends.contains(api.services[i].id) && !api.app.actions[j].contains(.Recheck) {
+            api.app.actions[j].push(.Recheck)
+        }
+    }
+}
+
+priv fn heartbeat(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let auth = http.header_str_opt(req, rx, "authorization") ?? ""
     if !auth.starts_with("Bearer ") { return http.Response.status(401) }
     for i in 0..api.services.len() {
@@ -49,8 +74,15 @@ priv fn heartbeat(mut api: Api, path: str, req: http.WireRequest, rx: [u8]) -> h
             let content = http.header_str_opt(req, rx, "content-type") ?? ""
             if content.split(";")[0] != "application/json" { return http.Response.status(415) }
             let body = http.body_value<Heartbeat>(req, rx) ?? return http.Response.status(400)
-            if api.app.actions[i].len() >= 64 { return http.Response.status(503) }
-            api.app.actions[i].push(.Heartbeat(c.position, body.healthy, std.sys.Clock.wall().ns / 1000000000, std.sys.Clock.now()))
+            // The local SMTP demo still records in its foreground worker.
+            if api.demo_mail && api.app.busy[i] { return http.Response.status(503) }
+            let action = Action.Heartbeat(c.position, body.healthy, std.sys.Clock.wall().ns / 1000000000, std.sys.Clock.now())
+            let batch = Batch { due: api.app.samples[i].due.clone(), action }
+            for check in api.services[i].checks { batch.observations.push(.None) }
+            let was_open = api.app.samples[i].open
+            if !commit_batch(mut api, store, i, move batch) { return http.Response.status(503) }
+            if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+            if api.demo_mail && !api.app.actions[i].contains(.Scheduled) { api.app.actions[i].push(.Scheduled) }
             return http.Response.json(200, Receipt { accepted: true })
         }
     }
@@ -97,7 +129,7 @@ priv fn route(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, req: ht
     }
     if req.head.method is .Post || req.head.method is .Put {
         if api.pending.is_some() && !(req.head.method is .Put) { return http.Response.status(503) }
-        if req.head.method is .Post && path.starts_with("/api/heartbeat/") { return heartbeat(mut api, path, req, rx) }
+        if req.head.method is .Post && path.starts_with("/api/heartbeat/") { return heartbeat(mut api, store, path, req, rx) }
         let native = path.starts_with("/native/v1/") && origin.is_empty() && (http.header_str_opt(req, rx, "x-vesper-client") ?? "") == "native"
         if !native && (origin.is_empty() || !secure_equal(http.header_str_opt(req, rx, "x-vesper-csrf") ?? "", api.csrf)) { return http.Response.status(403) }
         if req.head.method is .Put {
@@ -139,19 +171,13 @@ priv layer Server(move state: std.sync.Shared<std.sync.Mutex<Api>>, move store: 
         } else {
             std.sync.Shared.with_mutex<Api, http.Response>(state, |mut api: Api| -> http.Response { route(mut api, store, req, rx) })
         }
-        if answer.status == 200 && (req.head.method is .Put || path.starts_with("/api/heartbeat/")) {
+        if answer.status == 200 && req.head.method is .Put {
             // Let the scheduler commit before the caller refreshes. Never hold
             // its mutex while waiting for a worker or a configuration swap.
             let until = std.sys.Clock.now() + 2000000000
             while std.sys.Clock.now() < until {
                 let pending = std.sync.Shared.with_mutex<Api, bool>(state, |mut api: Api| -> bool {
-                    if req.head.method is .Put { return api.pending.is_some() }
-                    for i in 0..api.services.len() {
-                        if path.starts_with("/api/heartbeat/${api.services[i].id}/") {
-                            return api.app.busy[i] || !api.app.actions[i].is_empty()
-                        }
-                    }
-                    false
+                    api.pending.is_some()
                 })
                 if !pending { break }
                 std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
@@ -183,14 +209,11 @@ priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Sh
             while results.try_recv() is .Ok(update) {
                 let i = update.index
                 let was_open = api.app.samples[i].open
-                if !receive(mut api.app, move update) { return false }
-                if was_open && !api.app.samples[i].open && api.pending.is_none() {
-                    for j in 0..api.services.len() {
-                        if api.services[j].checks[0].depends.contains(api.services[i].id) && !api.app.actions[j].contains(.Recheck) {
-                            api.app.actions[j].push(.Recheck)
-                        }
-                    }
-                }
+                if update.batch is .Some(batch) {
+                    if !commit_batch(mut api, store, i, batch.clone()) { std.sys.Stdio.eprintln("Could not persist probe results"); return false }
+                    api.app.busy[i] = false
+                } else if !receive(mut api.app, move update) { return false }
+                if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
             }
             let old = api.services[0].checks[0].concurrency
             update_config(mut api, store)
@@ -236,7 +259,7 @@ priv fn daemon(move app: Dashboard, services: Vec<Service>, store: std.sync.Shar
     let proxied = !listener.peers.is_empty()
     let host = if proxied { listener.authority.clone() } else { "127.0.0.1:$port" }
     let writable = (std.os.env("VESPER_CONFIG_READ_ONLY") ?? if listener.server { "false" } else { "true" }) == "false" && std.sys.Fs.lstat(filename)?.mode & 146u16 != 0
-    let api = Api { app: move app, host, proxied, services: services.clone(), source: source.clone(), filename: filename.clone(), local,
+    let api = Api { app: move app, host, proxied, demo_mail: smtp != 0, services: services.clone(), source: source.clone(), filename: filename.clone(), local,
         started: stamp(std.sys.Clock.wall().ns / 1000000000), revision: revision(source), csrf, writable }
     let state = std.sync.Shared.new_mutex<Api>(move api)
     let stop = std.sync.Channel.new<bool>(1)
