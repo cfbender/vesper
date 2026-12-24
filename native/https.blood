@@ -1,10 +1,57 @@
 namespace native
 
+@derive(Copy) priv enum ResponseBody {
+    Always, Probe { expected: u16, match_text: bool, follow: bool }
+}
+
+priv fn needs_body(policy: ResponseBody, status: u16) -> bool {
+    match policy {
+        .Always => true
+        .Probe { expected, match_text, follow } => match_text && expected == status && !(follow && http.is_redirect(status))
+    }
+}
+
+// ClientFetch buffers even on open. Stream from an already approved peer so
+// a status decision never waits for a body or applies the body limit to it.
+priv fn plain_probe(move request: http.ClientRequest, url: http.Url, ips: Vec<str>, policy: ResponseBody, deadline: u64) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    for ip in ips {
+        let peer = probe_socket(ip, url.port) ?? return .None
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let left = deadline - now
+        let timeout = std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+        let fd = std.sys.Net.connect(peer, .Some(timeout)) ?? continue
+        let connected = std.sys.Clock.now()
+        if connected >= deadline { std.sys.Net.close_quiet(move fd); return .None }
+        request.timeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: (deadline - connected + 999999) / 1000000 }
+        provide { http.TlsNone } {
+            let stream = http.HttpStream.open_fd(move fd, request, http.StreamConfig { max_head_bytes: 65536 }) ?? return .None
+            defer { stream.close() }
+            let status = stream.status()
+            let headers = stream.headers()
+            let body = std.bytes.Bytes.new()
+            if needs_body(policy, status) {
+                if stream.framing() is .Sized { len } && len > request.max_response_bytes { return .None }
+                loop {
+                    let part = stream.next_chunk() ?? return .None
+                    let .Some(chunk) = move part else { break }
+                    if body.len() + chunk.len() > request.max_response_bytes { return .None }
+                    body.push_bytes(chunk.view_of())
+                }
+            }
+            return .Some(http.ClientResponse { status, headers: move headers, body: body.into_vec(), method: request.method, url: request.url.clone() })
+        }
+    }
+    .None
+}
+
 // Keep the HTTP parser, address policy and redirect handling in Blood. Only
 // the TLS records on this one already-connected peer go through OpenSSL.
-priv fn secure_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, extra: str) -> Option<http.ClientResponse>
+priv fn secure_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, extra: str,
+    policy: ResponseBody = .Always, until: u64 = 0) -> Option<http.ClientResponse>
     needs { std.sys.Net, std.sys.Clock, OpenSSL } {
-    let deadline = std.sys.Clock.now() + request.timeout.total_ms * 1000000
+    let deadline = if until != 0 { until } else { std.sys.Clock.now() + request.timeout.total_ms * 1000000 }
     let headers = ""
     for field in request.headers.entries() {
         let value = std.text.from_utf8_slice(field.value.view_of()) ?? return .None
@@ -36,12 +83,12 @@ priv fn secure_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, e
             .Bytes { data } => OpenSSL.write(session, data.view_of())
         }
         if sent != 1 { return .None }
-        return secure_response(session, request)
+        return secure_response(session, request, policy)
     }
     .None
 }
 
-priv fn secure_response(session: u64, request: http.ClientRequest) -> Option<http.ClientResponse> needs { OpenSSL } {
+priv fn secure_response(session: u64, request: http.ClientRequest, policy: ResponseBody) -> Option<http.ClientResponse> needs { OpenSSL } {
     let block = std.bytes.Bytes.zeroed(16384)
     let rx = std.bytes.Bytes.new()
     let scan = 0u64
@@ -70,6 +117,9 @@ priv fn secure_response(session: u64, request: http.ClientRequest) -> Option<htt
         let name = line[..colon].clone()
         let value = line[colon+1..].trim().clone()
         headers.append(name, value) ?? return .None
+    }
+    if !needs_body(policy, head.status) {
+        return .Some(http.ClientResponse { status: head.status, headers: move headers, body: [], method: request.method, url: request.url.clone() })
     }
     let limit = request.max_response_bytes
     if head.framing is .Sized { len } && len > limit { return .None }

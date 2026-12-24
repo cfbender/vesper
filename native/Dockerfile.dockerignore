@@ -5,6 +5,7 @@ native/.blood/
 !native/linux-cc
 !native/icons_image.c
 !native/openssl.c
+!native/resolver.c
 !native/*.py
 !native/demo.yaml
 !wasm/*.blood

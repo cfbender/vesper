@@ -8,6 +8,7 @@ priv shareable extern service OpenSSL {
     fn write(session: u64, data: [u8]) -> i32 = "vesper_ssl_write"
     fn read(session: u64, mut dst: [u8]) -> i32 = "vesper_ssl_read"
     fn finish(session: u64) = "vesper_ssl_finish"
+    fn resolve(host: [u8], remaining: u64, mut answers: [u8]) -> u64 = "vesper_resolve"
 }
 
 priv fn sha256(data: [u8]) -> [u8; 32] needs { OpenSSL } {

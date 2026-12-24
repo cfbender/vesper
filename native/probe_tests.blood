@@ -20,6 +20,24 @@ test "probe denies special addresses even in broad networks and canonicalizes ma
     }
 }
 
+test "probe resolver returns IPv4 and IPv6 and discards expired results" {
+    provide { OpenSSL, std.sys.Clock.Live } {
+        let deadline = std.sys.Clock.now() + 1000000000
+        provide { DeadlineDns(deadline) } {
+            // Numeric inputs exercise the real worker without network access.
+            assert std.sys.Dns.resolve("10.1.2.3")? == ["10.1.2.3"]
+            assert std.sys.Dns.resolve("fd00::1")? == ["fd00::1"]
+        }
+        provide { DeadlineDns(0) } { assert std.sys.Dns.resolve("10.1.2.3")?.is_empty() }
+    }
+}
+
+test "probe follows redirects before body checks but notifications always read the body" {
+    assert !needs_body(.Probe { expected: 302, follow: true, match_text: true }, 302)
+    assert needs_body(.Probe { expected: 302, follow: false, match_text: true }, 302)
+    assert needs_body(.Always, 302) && needs_body(.Always, 503)
+}
+
 test "probe pins only allowed DNS answers and never treats a DNS answer as numeric loopback" {
     provide { OpenSSL } {
         let source = probe_yaml("10.0.0.0/8, 127.0.0.1/32", "url: 'https://lab.test/health?q=1', follow_redirects: true, headers: {Authorization: {file: token}}")
@@ -109,11 +127,17 @@ test "probe follows a relative redirect and revalidates an out-of-policy destina
             let checks = config(source, true)?
             scope {
                 let task = fork { run_probe(checks[0]) }
-                let first = probe_reply(listener, "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let first = probe_reply(listener, "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 99999999\r\n\r\n") ?? ""
                 let second = probe_reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready") ?? ""
                 let result = std.tasks.Task.join_ok(move task)
                 assert first.starts_with("GET /a ") && second.starts_with("GET /b ")
                 assert result.pass && result.code == 200
+            }
+            scope {
+                let task = fork { run_probe(checks[0]) }
+                let _ = probe_reply(listener, "HTTP/1.1 503 Unavailable\r\nContent-Length: 99999999\r\n\r\n") ?? ""
+                let result = std.tasks.Task.join_ok(move task)
+                assert !result.pass && result.code == 503
             }
             scope {
                 let task = fork { run_probe(checks[0]) }
@@ -144,9 +168,9 @@ test "probe pins IPv6 DNS and literal redirects without rewriting the HTTP autho
             let peer = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("fd00::1")?, port)
             let fixture = std.sys.SocketAddr.v6(local, port)
             scope {
-                let task = fork { provide { ProbeNet([(peer, fixture)]) } { run_probe(checks[0]) } }
+                let task = fork { provide { ProbeNet([(peer, fixture)]) } { probe_until(checks[0], std.sys.Clock.now() + 3000000000) } }
                 let first = probe_reply(listener, "HTTP/1.1 302 Found\r\nLocation: http://[fd00::1]:$port/b\r\nContent-Length: 0\r\n\r\n") ?? ""
-                let second = probe_reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") ?? ""
+                let second = probe_reply(listener, "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n") ?? ""
                 let result = std.tasks.Task.join_ok(move task)
                 assert first.contains("Host: lab.test:$port\r\n")
                 assert second.contains("Host: [fd00::1]:$port\r\n")

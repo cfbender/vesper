@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "native.main"
     ffi: .Some { value: Ffi {
-        symbols: ["getpeername", "vesper_icon_thumbnail", "vesper_ssl_*"]
+        symbols: ["getpeername", "vesper_icon_thumbnail", "vesper_ssl_*", "vesper_resolve"]
         linux: Link {
-            c_sources: ["icons_image.c", "openssl.c"]
+            c_sources: ["icons_image.c", "openssl.c", "resolver.c"]
             libs: ["jpeg", "webp", "png", "ssl", "crypto"]
         }
     } }

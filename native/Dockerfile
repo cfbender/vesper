@@ -22,7 +22,7 @@ RUN curl -fsSL --retry 3 -o /tmp/wgpu.zip https://github.com/gfx-rs/wgpu-native/
 ENV PATH=/opt/blood:$PATH BLOOD_CC=/src/native/linux-cc
 WORKDIR /src/native
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev openssl && rm -rf /var/lib/apt/lists/*
-COPY native/package.blood native/package.lock native/linux-cc native/icons_image.c native/openssl.c ./
+COPY native/package.blood native/package.lock native/linux-cc native/icons_image.c native/openssl.c native/resolver.c ./
 RUN blood --version && blood pkg fetch
 
 FROM toolchain AS wasm

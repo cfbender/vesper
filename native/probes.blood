@@ -167,6 +167,7 @@ priv fn probe_failure(message: str) -> Observation {
 
 priv fn probe_tcp(p: ProbeSettings, deadline: u64) -> Observation needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
     let ips = probe_addresses(p.host, p.ranges)
+    if std.sys.Clock.now() >= deadline { return probe_failure("Connection timed out") }
     if ips.is_empty() { return probe_failure("No permitted address") }
     for ip in ips {
         let addr = probe_socket(ip, p.port) ?? continue
@@ -192,9 +193,15 @@ priv fn probe_redirect(url: http.Url, response: http.ClientHeaders, mut headers:
 }
 
 priv fn run_probe(c: Config) -> Observation
-    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots }
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env }
 {
     let deadline = std.sys.Clock.now() + c.timeout * 1000000000
+    provide { DeadlineDns(deadline) } { probe_until(c, deadline) }
+}
+
+priv fn probe_until(c: Config, deadline: u64) -> Observation
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env }
+{
     let p = c.probe
     if c.kind == "tcp" { return probe_tcp(p, deadline) }
     let url = http.parse_url(p.url) ?? return probe_failure("Invalid URL")
@@ -206,6 +213,7 @@ priv fn run_probe(c: Config) -> Observation
     let extra = ""
     for hop in 0..6 {
         let ips = probe_addresses(bare_host(url.host), p.ranges)
+        if std.sys.Clock.now() >= deadline { return probe_failure("HTTP request timed out") }
         if ips.is_empty() { return probe_failure("No permitted address") }
         if url.scheme is .Https && !c.private_ca_file.is_empty() && extra.is_empty() {
             extra = read_secret("file:${c.private_ca_file}") ?? return probe_failure("Private CA unavailable")
@@ -214,10 +222,10 @@ priv fn run_probe(c: Config) -> Observation
         let request = http.ClientRequest.get(http.url_text(url))
         request.headers = headers.clone()
         request.max_response_bytes = c.max_bytes
-        let now = std.sys.Clock.now()
-        if now >= deadline { return probe_failure("HTTP request timed out") }
-        request.timeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: (deadline - now + 999999) / 1000000 }
-        let result = pinned_http(request, url, ips, extra)
+        let policy = ResponseBody.Probe { expected: c.expected, match_text: !c.body.is_empty(), follow: p.follow_redirects }
+        let result = if url.scheme is .Https {
+            secure_http(request, url, ips, extra, policy, deadline)
+        } else { plain_probe(move request, url, ips, policy, deadline) }
         if std.sys.Clock.now() >= deadline { return probe_failure("HTTP request timed out") }
         let .Some(response) = move result else { return probe_failure("HTTP request failed") }
         let head_size = 0u64

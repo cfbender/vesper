@@ -36,10 +36,15 @@ class Web(BaseHTTPRequestHandler):
         if self.path == '/redirect':
             self.send_response(302)
             self.send_header('Location', '/chunked')
-            self.send_header('Content-Length', '0')
+            self.send_header('Content-Length', '99999999')
             self.end_headers()
             return
         self.send_response(503 if self.path == '/fail' else 200)
+        if self.path in ('/stall', '/fail'):
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            time.sleep(2)
+            return
         if self.path == '/chunked':
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
@@ -109,8 +114,11 @@ def fixture(context, mode='https'):
             server.shutdown()
 
 
-def check(root, url, ca='trusted.pem', channels='', limit=4096):
+def check(root, url, ca='trusted.pem', channels='', limit=4096, body=True, preload=None):
     extra = f', private_ca_file: {ca}' if ca else ''
+    target = f"url: '{url}', follow_redirects: true" if url else 'kind: tcp, host: slow.invalid, port: 80'
+    if url and body:
+        target += ', body_contains: ok'
     cfg = root / 'config.yaml'
     cfg.write_text(f'''network: {{allowed_cidrs: [127.0.0.1/32], max_response_bytes: {limit}{extra}}}
 defaults: {{failure_threshold: 1, timeout_seconds: 1}}
@@ -119,10 +127,12 @@ machines:
     services:
       api:
         checks:
-          http: {{url: '{url}', body_contains: ok, follow_redirects: true}}
+          health: {{{target}}}
 {channels}''')
     with tempfile.TemporaryDirectory(dir=root) as data:
         env = dict(os.environ, VESPER_SECRETS_DIR=str(root), TEST_PASSWORD='fixture')
+        if preload:
+            env['LD_PRELOAD'] = str(preload)
         result = subprocess.run(['./native', 'check', cfg, Path(data) / 'test.db', '--local'],
                                 env=env, timeout=6, text=True, capture_output=True)
         assert not result.returncode, result
@@ -130,6 +140,21 @@ machines:
 
 
 def main(root):
+    # Stall libc locally instead of relying on DNS servers or resolver retries.
+    shim = root / 'slow.so'
+    subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', shim], check=True, text=True, input='''
+        #include <netdb.h>
+        #include <unistd.h>
+        int getaddrinfo(const char *name, const char *service, const struct addrinfo *h, struct addrinfo **out) {
+            sleep(3);
+            return EAI_AGAIN;
+        }
+    ''')
+    for target in ['http://slow.invalid/', None]:
+        before = time.monotonic()
+        output = check(root, target, preload=shim)
+        elapsed = time.monotonic() - before
+        assert 'Down' in output and .9 <= elapsed < 1.9, (output, elapsed)
     trusted = certificate(root, 'trusted.pem', 'IP:127.0.0.1')
     wrong = certificate(root, 'wrong.pem', 'DNS:wrong.invalid')
     (root / 'broken.pem').write_text((root / 'trusted.pem').read_text() + 'invalid')
@@ -143,6 +168,9 @@ def main(root):
         assert not web.paths
         assert 'Healthy HTTP=200' in check(root, url + '/redirect')
         assert web.paths == ['/redirect', '/chunked']
+        assert 'Healthy HTTP=200' in check(root, url + '/stall', body=False)
+        assert 'Down HTTP=503' in check(root, url + '/fail')
+        assert 'Down HTTP=0' in check(root, url + '/stall')
         assert 'Down HTTP=0' in check(root, url + '/short')
         assert 'Down HTTP=0' in check(root, url + '/chunked', limit=1)
         before = time.monotonic()
