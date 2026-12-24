@@ -11,22 +11,23 @@ priv enum DeliveryResult { Accepted, Rejected, Transient, RetryAfter(u64) }
 
 // Unlike checks, notifications can reach public destinations without an allowlist.
 // Keep the chosen address pinned, but retain the original host for TLS and HTTP.
-priv fn notification_address(host: str, ranges: Vec<Cidr>) -> Option<str> needs { std.sys.Dns } {
-    if !valid_probe_host(host) { return .None }
+priv fn notification_address(host: str, ranges: Vec<Cidr>) -> Result<str, DeliveryResult> needs { std.sys.Dns } {
+    if !valid_probe_host(host) { return .Err(.Rejected) }
     let literal = http.parse_ip(host).is_some()
-    let answers: Vec<str> = if literal { [host.clone()] } else { std.sys.Dns.resolve(host) ?? return .None }
+    let answers: Vec<str> = if literal { [host.clone()] } else { std.sys.Dns.resolve(host) ?? return .Err(.Transient) }
+    if answers.is_empty() { return .Err(.Transient) }
     for i in 0..answers.len() {
         if i == 16 { break }
         let .Some(ip) = http.parse_ip(answers[i]) else { continue }
-        if permitted(ip, ranges, literal) { return .Some(answers[i].clone()) }
+        if permitted(ip, ranges, literal) { return .Ok(answers[i].clone()) }
         if http.is_private(answers[i]) { continue }
         match canonical_ip(ip) {
             .V4 { addr } => { if denied_v4(addr) { continue } }
             .V6 { hi, lo } => { if denied_v6(hi, lo) { continue } }
         }
-        return .Some(answers[i].clone())
+        return .Ok(answers[i].clone())
     }
-    .None
+    .Err(.Rejected)
 }
 
 priv fn form_value(value: str) -> str {
@@ -119,7 +120,10 @@ priv fn deliver_http(s: Map<str, str>, n: Notifications, request: http.ClientReq
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
     let url = http.parse_url(request.url) ?? return .Rejected
     if url.host.contains("@") || request.url.contains("#") || request.url.contains("\\") { return .Rejected }
-    let ip = notification_address(bare_host(url.host), n.ranges) ?? return .Rejected
+    let ip = match notification_address(bare_host(url.host), n.ranges) {
+        .Ok(address) => address
+        .Err(reason) => return reason
+    }
     let extra = ""
     if url.scheme is .Https && !n.private_ca_file.is_empty() {
         extra = read_secret("file:${n.private_ca_file}") ?? return .Rejected

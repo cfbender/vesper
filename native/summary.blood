@@ -1,7 +1,40 @@
 namespace native
 
 priv struct NotificationRound { services: Vec<Service>, samples: Vec<Snapshot>, busy: Vec<bool>, revision: str }
-priv struct Digest { alerts: Vec<Alert> = [], lines: Vec<str> = [], down: bool = false }
+priv struct Digest { alerts: Vec<Alert> = [], lines: Vec<str> = [], down: bool = false, closed: bool = false }
+
+// Return false when the summary is full. A recovery can predate removal, or
+// the same target may have been re-added, so use the incident's own history.
+priv fn append_digest(mut db: bsqlite.Database, mut batch: Digest, alert: Alert, name: str, health: str, now: i64, single: bool) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let key: Vec<bsqlite.OwnedVal> = [.Int(alert.outage)]
+    let row = db.query_params("SELECT opened,resolved FROM outages WHERE id=?", key.view_of())?
+    let opened = string_cell(row, 0, 0)?
+    let start = std.time.parse_rfc3339(opened) ?? return true
+    let end = now
+    let label = if alert.event == "Reminder" { "Reminder · $health" } else { health.clone() }
+    let closed = false
+    if row.cell(0, 1) is .Some(.Text(raw)) {
+        if alert.event != "Recovered" { return true }
+        end = (std.time.parse_rfc3339(std.text.from_utf8_slice(raw)?) ?? return true).ns / 1000000000
+        let events = db.query_params("""
+            SELECT message FROM incident_events WHERE outage=? AND message IN
+            ('Closed: service removed from configuration','Closed: service has no enabled checks') LIMIT 1
+            """, key.view_of())?
+        closed = !events.is_empty()
+        label = if !closed { "Recovered" } else if string_cell(events, 0, 0)? == "Closed: service removed from configuration" {
+            "CLOSED (removed from configuration)"
+        } else { "CLOSED (no enabled checks)" }
+    }
+    let duration = std.num.max<i64>(0, end - start.ns / 1000000000)
+    let line = "$label: $name since $opened, ${duration}s"
+    if !batch.lines.is_empty() && std.text.join(batch.lines, "\n").len() + line.len() > 1600 { return false }
+    if alert.event != "Recovered" { batch.down = true }
+    if closed { batch.closed = true }
+    batch.lines.push(move line)
+    batch.alerts.push(alert.clone())
+    !single && batch.alerts.len() < 12
+}
 
 // Rebuild from current state on each pass. Never enqueue rendered messages:
 // an incident can resolve while a provider is rate-limited or unavailable.
@@ -10,30 +43,31 @@ priv fn digest(path: str, round: NotificationRound, channel: NotificationChannel
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let batch = Digest {}
+    let recipient = recipient_key(channel)
+    if !recipient_ready(mut db, recipient, now, round.services[0].checks[0].channels.revision)? { return move batch }
+    // Missing services no longer have snapshots. Keep configured targets on
+    // the normal path below, including paused, silenced and disabled targets.
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient)]
+    let rows = db.query_params("""
+        SELECT d.outage,o.target FROM deliveries d JOIN outages o ON o.id=d.outage
+        WHERE d.recipient=? AND d.sent IS NOT NULL AND d.recovered IS NULL
+          AND o.resolved IS NOT NULL ORDER BY d.outage
+        """, key.view_of())?
+    let configured = Set.new<str>()
+    for service in round.services { let _ = configured.insert(service.id.clone()) }
+    for i in 0..rows.len() {
+        let target = string_cell(rows, i, 1)?
+        if configured.contains(target) { continue }
+        let alert = Alert { outage: integer(rows, i, 0)?, recipient: recipient.clone(), event: "Recovered", index: 0 }
+        if !append_digest(mut db, mut batch, alert, target, "", now, channel.per_incident)? { return move batch }
+    }
     for i in 0..round.services.len() {
         if round.busy[i] || !round.services[i].checks[0].notifications { continue }
         let service = round.services[i].clone()
         service.checks[0].channels.channels = [channel.clone()]
         let .Some(items) = pending_alerts(mut db, service, round.samples[i], 0, now)? else { continue }
-        let alert = items[0]
-        let key: Vec<bsqlite.OwnedVal> = [.Int(alert.outage)]
-        let row = db.query_params("SELECT opened,resolved FROM outages WHERE id=?", key.view_of())?
-        let opened = string_cell(row, 0, 0)?
-        let start = std.time.parse_rfc3339(opened) ?? continue
-        let end = now
-        if row.cell(0, 1) is .Some(.Text(raw)) {
-            if alert.event != "Recovered" { continue }
-            end = (std.time.parse_rfc3339(std.text.from_utf8_slice(raw)?) ?? continue).ns / 1000000000
-        }
-        let duration = std.num.max<i64>(0, end - start.ns / 1000000000)
-        let state = if alert.event == "Recovered" { "Recovered" } else { round.samples[i].health.clone() }
-        let label = if alert.event == "Reminder" { "Reminder · $state" } else { state.clone() }
-        let line = "$label: ${service.machine} / ${service.service} (${service.id}) since $opened, ${duration}s"
-        if !batch.lines.is_empty() && std.text.join(batch.lines, "\n").len() + line.len() > 1600 { break }
-        if alert.event != "Recovered" { batch.down = true }
-        batch.lines.push(move line)
-        batch.alerts.push(alert.clone())
-        if channel.per_incident || batch.alerts.len() >= 12 { break }
+        let name = "${service.machine} / ${service.service} (${service.id})"
+        if !append_digest(mut db, mut batch, items[0], name, round.samples[i].health, now, channel.per_incident)? { break }
     }
     move batch
 }
@@ -41,7 +75,7 @@ priv fn digest(path: str, round: NotificationRound, channel: NotificationChannel
 priv fn digest_message(batch: Digest, dashboard_url: str, now: i64) -> NotificationMessage {
     let single = batch.alerts.len() == 1
     let id = if single { batch.alerts[0].outage } else { 0i64 }
-    let title = if single { "Vesper: ${batch.alerts[0].event}" } else { "Vesper: ${batch.alerts.len()} incident updates" }
+    let title = if !single { "Vesper: ${batch.alerts.len()} incident updates" } else if batch.closed { "Vesper: Closed" } else { "Vesper: ${batch.alerts[0].event}" }
     let link = if single { "$dashboard_url/incidents/$id" } else { "$dashboard_url/incidents" }
     NotificationMessage { title, link, id: "vesper", incident: id, at: stamp(now), status: if batch.down { "down" } else { "up" }, line: std.text.join(batch.lines, "\n") }
 }

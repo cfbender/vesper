@@ -1,5 +1,40 @@
 namespace native
 
+test "removed services drain accepted outage marks without mislabeling prior recoveries" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let services = group(config(single_check("url: 'http://10.1.2.129/'"), false)?)
+        let round = NotificationRound { services, samples: [Snapshot { silence: 999 }], busy: [false], revision: "a" }
+        let channel = NotificationChannel { id: "ops", kind: "webhook", per_incident: true }
+        let other = NotificationChannel { id: "other", kind: "webhook" }
+        let db = bsqlite.Database.open_rw("/removed")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        let _ = db.exec("""
+            INSERT INTO outages VALUES(1,'lab/gone','1970-01-01T00:00:01Z',NULL);
+            INSERT INTO outages VALUES(2,'lab/healthy','1970-01-01T00:00:02Z','1970-01-01T00:00:10Z');
+            INSERT INTO outages VALUES(3,'lab/api','1970-01-01T00:00:03Z','1970-01-01T00:00:10Z');
+            COMMIT;
+            """)?
+        for id in 1..4 {
+            assert save_alert("/removed", 0, Alert { outage: id.to_i64(), event: "Down", recipient: recipient_key(channel), index: 0 }, .Accepted, 4, "a")?
+        }
+        assert reconcile_incidents("/removed", round.services, true)?
+        assert digest("/removed", round, other, 20)?.alerts.is_empty()
+        let first = digest("/removed", round, channel, 20)?
+        assert first.alerts.len() == 1 && first.alerts[0].outage == 1
+        let msg = digest_message(first, "", 20)
+        assert msg.status == "up" && msg.line.contains("CLOSED (removed from configuration)") && msg.line.contains("lab/gone") && !msg.title.contains("Recovered")
+        assert !save_digest("/removed", 0, first.alerts, .Transient, 20, "a")?
+        assert digest("/removed", round, channel, 24)?.alerts.is_empty()
+        assert digest("/removed", round, channel, 25)?.alerts[0].outage == 1
+        assert save_digest("/removed", 0, first.alerts, .Accepted, 25, "a")?
+        let second = digest("/removed", round, channel, 26)?
+        assert second.alerts[0].outage == 2 && second.lines[0].contains("Recovered") && second.lines[0].contains("8s")
+        assert save_digest("/removed", 0, second.alerts, .Accepted, 26, "a")?
+        assert digest("/removed", round, channel, 27)?.alerts.is_empty()
+    }
+}
+
 test "a channel gets one durable summary while on-call incidents stay independent" {
     provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
         let services = group(config("""

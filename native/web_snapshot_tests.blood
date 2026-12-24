@@ -1,5 +1,24 @@
 namespace native
 
+test "partial recovery stays pending despite a successful legacy alert" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        checks[0].channels.enabled = true
+        let db = bsqlite.Database.open_rw("/partial")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        let _ = db.exec("""
+            INSERT INTO deliveries VALUES(1,'a',1,NULL,2,NULL),(1,'b',1,NULL,NULL,NULL),(1,'c',NULL,NULL,NULL,'Down');
+            INSERT INTO alerts VALUES(1,0,'Recovered',1);
+            COMMIT;
+            """)?
+        let incident = WebIncident { id: 1, service_id: "lab/api", service_name: "api", opened_at: stamp(1), resolved_at: .Some(stamp(2)), notification_state: "" }
+        assert web_delivery(mut db, checks[0], incident, 3)? == "recovery pending delivery"
+        let _ = db.exec("UPDATE deliveries SET recovered=4 WHERE recipient='b'")?
+        assert web_delivery(mut db, checks[0], incident, 5)? == "outage and recovery sent"
+    }
+}
+
 test "web snapshot bounds history and shows only public configuration and evidence" {
     provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
         let source = single_check("url: 'http://10.1.2.129/private-target', body_contains: private-matcher")

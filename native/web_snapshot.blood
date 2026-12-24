@@ -125,18 +125,38 @@ priv fn web_parent(mut db: bsqlite.Database, c: Config, mut incident: WebInciden
     }
 }
 
+priv fn recovery_state(mut db: bsqlite.Database, id: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let key: Vec<bsqlite.OwnedVal> = [.Int(id)]
+    let marks = db.query_params("""
+        SELECT count(*),count(sent),count(recovered),count(CASE WHEN sent IS NOT NULL AND recovered IS NULL AND failed='Recovered' THEN 1 END)
+        FROM deliveries WHERE outage=?
+        """, key.view_of())?
+    if integer(marks, 0, 0)? == 0 {
+        let legacy = db.query_params("SELECT event,accepted FROM alerts WHERE outage=? AND port=0 ORDER BY rowid DESC LIMIT 1", key.view_of())?
+        if legacy.is_empty() { return "history only: the outage was never delivered" }
+        if integer(legacy, 0, 1)? == 0 { return "delivery failed" }
+        if string_cell(legacy, 0, 0)? == "Recovered" { return "outage and recovery sent" }
+    } else {
+        if integer(marks, 0, 1)? == 0 { return "history only: the outage was never delivered" }
+        if integer(marks, 0, 3)? > 0 { return "delivery failed" }
+        if integer(marks, 0, 1)? == integer(marks, 0, 2)? { return "outage and recovery sent" }
+    }
+    "recovery pending delivery"
+}
+
 priv fn web_delivery(mut db: bsqlite.Database, c: Config, incident: WebIncident, now: i64) -> str
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     if !c.notifications { return "notifications disabled for this service" }
     if !c.channels.enabled { return "notifications not configured" }
-    let key: Vec<bsqlite.OwnedVal> = [.Int(incident.id)]
-    let attempts = db.query_params("SELECT event,accepted FROM alerts WHERE outage=? AND port=0 ORDER BY rowid DESC LIMIT 1", key.view_of())?
     let resolved = incident.resolved_at.is_some()
-    if !attempts.is_empty() {
-        if integer(attempts, 0, 1)? == 0 { return "delivery failed" }
-        if string_cell(attempts, 0, 0)? == "Recovered" { return "outage and recovery sent" }
-        if !resolved { return "outage sent" }
-    } else if resolved { return "history only: the outage was never delivered" }
+    if resolved {
+        let state = recovery_state(mut db, incident.id)?
+        if state != "recovery pending delivery" { return move state }
+    } else {
+        let key: Vec<bsqlite.OwnedVal> = [.Int(incident.id)]
+        let attempts = db.query_params("SELECT accepted FROM alerts WHERE outage=? AND port=0 ORDER BY rowid DESC LIMIT 1", key.view_of())?
+        if !attempts.is_empty() { return if integer(attempts, 0, 0)? == 0 { "delivery failed" } else { "outage sent" } }
+    }
     let prefix = if resolved { "recovery deferred" } else { "suppressed" }
     if c.paused { return "$prefix: service is paused" }
     let target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.id)]
@@ -162,14 +182,17 @@ priv fn web_incidents(mut db: bsqlite.Database, services: Vec<Service>, rows: bs
             notification_state: "notifications disabled for this service" }
         if rows.cell(i, 3) is .Some(.Text(stop)) { item.resolved_at = .Some(std.text.from_utf8_slice(stop)?) }
         item.events.push(WebEvent { at: item.opened_at.clone(), message: "Confirmed down" })
+        let configured = false
         for service in services {
             if service.id != target { continue }
+            configured = true
             let c = service.checks[0]
             item.service_name = service.service.clone()
             web_parent(mut db, c, mut item)?
             item.notification_state = web_delivery(mut db, c, item, now)?
             break
         }
+        if !configured && item.resolved_at.is_some() { item.notification_state = recovery_state(mut db, id)? }
         let key: Vec<bsqlite.OwnedVal> = [.Int(id)]
         let events = db.query_params("SELECT at,message FROM incident_events WHERE outage=? ORDER BY id DESC LIMIT 100", key.view_of())?
         let has_ack = false

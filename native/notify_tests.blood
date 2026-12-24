@@ -100,6 +100,67 @@ test "provider response codes override successful HTTP status and preserve throt
     assert notification_verdict("matrix", s, r) is .RetryAfter(2)
 }
 
+test "notification DNS errors and empty answers retry but forbidden addresses do not" {
+    provide { OpenSSL, std.sys.Host } { provide { std.sys.Env.Snapshot, std.sys.Dns.Memory } {
+        let m = NotificationMessage { id: "api", title: "Down", line: "offline", link: "https://status.invalid", status: "down", at: "now" }
+        for kind in ["smtp", "webhook"] {
+            let channel = NotificationChannel { id: "ops", kind: kind.clone() }
+            let host = "$kind.invalid"
+            channel.values.insert("host", host.clone())
+            channel.values.insert("url", "https://$host/")
+            assert deliver_notification(Notifications {}, channel, m) is .Transient
+            std.sys.DnsTable.set(host, [])
+            assert deliver_notification(Notifications {}, channel, m) is .Transient
+            std.sys.DnsTable.set(host, ["127.0.0.1", "169.254.169.254"])
+            assert deliver_notification(Notifications {}, channel, m) is .Rejected
+        }
+    } }
+}
+
+priv fn starttls_reply(listener: std.os.Fd, reply: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    if reply.is_empty() { return true }
+    if !reply.starts_with("421") {
+        for (greeting, expected) in [("220 ready", "EHLO vesper.invalid"), ("250-hello\r\n250 STARTTLS", "STARTTLS")] {
+            std.sys.Net.send(fd, std.bytes.of_str("$greeting\r\n"))?
+            let command = std.bytes.Bytes.new()
+            while command.len() < expected.len() + 2 {
+                if std.sys.Net.recv_upto(fd, mut command, 128)? == 0 { return false }
+            }
+            if std.text.from_utf8_lossy(command.view_of()) != "$expected\r\n" { return false }
+        }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str("$reply\r\n"))?
+    true
+}
+
+test "notification STARTTLS retries disconnects and temporary replies but rejects permanent replies" {
+    provide { OpenSSL, std.sys.Host } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let n = Notifications { ranges: [Cidr { ip: .V4 { addr: 0x7f000001 }, bits: 32, local: true }] }
+        let s = Map.new<str, str>()
+        s.insert("host", "127.0.0.1")
+        s.insert("port", "$port")
+        let m = NotificationMessage { id: "api", title: "Down", line: "offline", link: "https://status.invalid", status: "down", at: "now" }
+        for reply in ["421 unavailable", "454 try later", "", "550 denied"] {
+            scope {
+                let task = fork { deliver_mail(s, n, m) }
+                let sent = starttls_reply(listener, reply) ?? false
+                let result = std.tasks.Task.join_ok(move task)
+                assert sent
+                if reply.starts_with("550") { assert result is .Rejected } else { assert result is .Transient }
+            }
+        }
+        let silent = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move silent) }
+        let timeout = try smtp_starttls(silent, std.sys.Clock.now() + 1000000)
+        assert timeout is .Err(.Transient)
+    } }
+}
+
 test "response classification honors Telegram API errors and retry intervals" {
     let settings = Map.new<str, str>()
     let response = http.ClientResponse { status: 200, body: std.bytes.of_str("{}") }

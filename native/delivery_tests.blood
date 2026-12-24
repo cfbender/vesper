@@ -1,5 +1,21 @@
 namespace native
 
+test "delivery only records aggregate recovery once all Down recipients are done" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/aggregate")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        let _ = db.exec("INSERT INTO deliveries VALUES(1,'a',1,NULL,NULL,NULL),(1,'b',1,NULL,NULL,NULL),(1,'c',NULL,NULL,NULL,'Down')")?
+        let alert = Alert { outage: 1, event: "Recovered", recipient: "a", index: 0 }
+        assert !mark_delivery(mut db, 0, alert, .Transient, 2)?
+        assert mark_delivery(mut db, 0, alert, .Accepted, 7)?
+        assert db.query("SELECT * FROM alerts WHERE event='Recovered'")?.is_empty()
+        alert.recipient = "b"
+        assert mark_delivery(mut db, 0, alert, .Accepted, 8)?
+        assert !db.query("SELECT * FROM alerts WHERE event='Recovered' AND accepted=1")?.is_empty()
+    }
+}
+
 test "delivery retries only failures and reminders follow accepted timestamps" {
     provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
         let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?

@@ -192,6 +192,15 @@ def incidents(src, out):
         'ambiguous open incident')
     for ident, outage, at, message in src.execute('SELECT * FROM incident_events'):
         out.execute('INSERT INTO incident_events VALUES(?,?,?,?)', (ident, outage, epoch(at), message))
+    # Native summaries use the closure event even after the service is re-added.
+    # Preserve Rust's reason when the corresponding history row is missing.
+    for reason, message in [('removed', 'Closed: service removed from configuration'),
+                            ('no_checks', 'Closed: service has no enabled checks')]:
+        for outage, at in out.execute('''SELECT o.id,o.resolved FROM outages o
+                JOIN rust_incident_details d ON d.outage=o.id
+                WHERE d.resolution=? AND o.resolved IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM incident_events WHERE outage=o.id AND message=?)''', (reason, message)):
+            out.execute('INSERT INTO incident_events(outage,at,message) VALUES(?,?,?)', (outage, epoch(at), message))
     for ident, at, action, target in src.execute('SELECT * FROM audit'):
         out.execute('INSERT INTO audit VALUES(?,?,?,?)', (ident, epoch(at), action, target))
     for target, until in src.execute('SELECT * FROM silences'):
@@ -230,9 +239,11 @@ def delivery(src, out, mapping):
                     (outage, mapping.get(old, old), epoch(sent),
                      epoch(reminded) if reminded is not None else None,
                      epoch(recovered) if recovered is not None else None))
-    for column, event in [('sent', 'Down'), ('reminded', 'Reminder'), ('recovered', 'Recovered')]:
+    for column, event in [('sent', 'Down'), ('reminded', 'Reminder')]:
         out.execute(f'''INSERT INTO alerts SELECT DISTINCT outage,0,?,1 FROM deliveries
                         WHERE {column} IS NOT NULL''', (event,))
+    out.execute('''INSERT INTO alerts SELECT outage,0,'Recovered',1 FROM deliveries
+                   GROUP BY outage HAVING count(recovered)=count(*)''')
     for old, retry, backoff, failures, _, _, revision, _ in src.execute('SELECT * FROM telegram_channel'):
         require(old and type(failures) is int and failures >= 0, 'invalid channel state')
         seen.add(old)

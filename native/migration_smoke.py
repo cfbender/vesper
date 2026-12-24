@@ -2,10 +2,12 @@
 import hashlib
 import json
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,6 +55,9 @@ def exercise(root, url, messages):
         db.execute("INSERT INTO check_events VALUES(10,'lab/api/http',?,'down','timeout')", (AT,))
         db.execute("INSERT INTO check_events VALUES(11,'lab/job/beat',?,'down','No heartbeat by deadline ...')", (AT,))
         db.execute("INSERT INTO incidents VALUES(3,'lab/api','API',?,?,'healthy',NULL,'lab/router')", (AT, AT))
+        db.execute("INSERT INTO incidents VALUES(4,'lab/gone','Gone',?,?,'removed',NULL,NULL)", (AT, AT))
+        db.execute("INSERT INTO deliveries VALUES(4,'other:0123456789abcdef',?,?,NULL)", (AT, AT))
+        db.execute("INSERT INTO deliveries VALUES(4,?,?,NULL,NULL)", (old, AT))
         db.execute("INSERT INTO incidents VALUES(7,'lab/api','API',?,NULL,NULL,?,NULL)", (AT, AT))
         db.execute("INSERT INTO incident_events VALUES(17,7,?,'Acknowledged')", (AT,))
         db.execute("INSERT INTO deliveries VALUES(3,?,?,?,NULL)", (old, AT, AT))
@@ -91,11 +96,14 @@ def exercise(root, url, messages):
         assert one('SELECT sum(passes),sum(failures) FROM sample_hours') == (701, 9)
         assert one('SELECT * FROM acknowledgements') == (7,)
         assert one('SELECT * FROM acknowledgements_at') == (7, SEC)
-        assert one('SELECT * FROM incident_events') == (17, 7, SEC, 'Acknowledged')
+        assert one('SELECT * FROM incident_events WHERE outage=7') == (17, 7, SEC, 'Acknowledged')
         assert one('SELECT * FROM silences') == ('lab/job', SEC + 1)
         assert one('SELECT * FROM audit') == (12, SEC, 'service.silence', 'lab/job')
         assert one('SELECT * FROM deliveries WHERE outage=7') == (7, new, SEC, SEC, None, None)
         assert one('SELECT recovered FROM deliveries WHERE outage=3') == (SEC,)
+        assert one("SELECT accepted FROM alerts WHERE outage=3 AND event='Recovered'") == (1,)
+        assert not one("SELECT accepted FROM alerts WHERE outage=4 AND event='Recovered'")
+        assert one("SELECT message FROM incident_events WHERE outage=4") == ('Closed: service removed from configuration',)
         assert one('SELECT * FROM delivery_limits') == (new, SEC + 1, 'sha256:old')
         assert one('SELECT * FROM delivery_backoff') == (new, 20, SEC + 1)
         assert one('SELECT * FROM outages WHERE resolved IS NULL') == (7, 'lab/api', AT, None)
@@ -125,6 +133,26 @@ machines:
     with closing(sqlite3.connect(dst)) as db:
         assert db.execute('SELECT count(*) FROM samples').fetchone() == (5,)
         assert db.execute('SELECT recovered FROM deliveries WHERE outage=7').fetchone()[0] > SEC
+
+    # The daemon must drain the imported pending recipient even though the
+    # service is no longer configured. Leave the other recipient untouched.
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    with subprocess.Popen([HERE / 'native', 'daemon', cfg, dst, str(port), '--local']) as daemon:
+        try:
+            with closing(sqlite3.connect(dst)) as db:
+                deadline = time.monotonic() + 10
+                while not db.execute("SELECT 1 FROM alerts WHERE outage=4 AND event='Recovered' AND accepted=1").fetchone():
+                    assert daemon.poll() is None and time.monotonic() < deadline, messages
+                    time.sleep(0.1)
+                assert db.execute('SELECT recovered FROM deliveries WHERE outage=4 AND recipient=?', (new,)).fetchone()[0] > SEC
+                assert db.execute('SELECT recovered FROM deliveries WHERE outage=4 AND recipient<>?', (new,)).fetchone() == (SEC,)
+            assert [m['status'] for m in messages] == ['up', 'up'], messages
+            assert 'CLOSED (removed from configuration): lab/gone' in messages[1]['text'], messages
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=5)
     assert src.read_bytes() == original
 
     bad = root / 'bad.db'
