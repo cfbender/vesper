@@ -51,12 +51,35 @@ async function exercise(path, description) {
     await refresh();
     await page.locator('footer').getByText(/Live/).waitFor();
     assert.equal(await button('30 days').getAttribute('aria-pressed'), 'true');
+    if (path === '/wasm/') {
+      const held = Promise.withResolvers();
+      await page.route('**/api/snapshot', async route => {
+        await held.promise;
+        await route.fallback();
+      }, { times: 1 });
+      await page.clock.setFixedTime(new Date(Date.now() + 20000));
+      try {
+        await refresh();
+        assert.match(await page.locator('footer').innerText(), /Disconnected/);
+        assert.ok(await button('Silence').isDisabled());
+      } finally { held.resolve(); }
+      await page.locator('footer').getByText(/Live/).waitFor();
+    }
     await button('Silence').click();
     await button('Resume notifications').click();
     await button('Silence').waitFor();
     await link('Edit service').click();
     const field = page.getByLabel('Description', { exact: true });
     await field.fill(description);
+    if (path === '/wasm/') {
+      await page.route('**/api/draft/test', async route => {
+        const [key] = Object.keys(route.request().postDataJSON().checks);
+        await new Promise(resolve => setTimeout(resolve, 10500));
+        await route.fulfill({ json: { results: { [key]: { healthy: true, message: 'Slow probe completed', latency_ms: 10500 } } } });
+      });
+      await button('Test this check').click();
+      await page.getByText('Slow probe completed').waitFor({ timeout: 20000 });
+    }
     await button('Save paused').click();
     await link('Edit service').click();
     assert.equal(await field.inputValue(), description);

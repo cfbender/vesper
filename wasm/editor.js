@@ -17,7 +17,7 @@ export function editorController({ path, request, mutate, draw, saved, catalog, 
   const [base, query] = path.split('?');
   const [, , machine, service] = base.split('/');
   const session = openDraft();
-  let draft, page = {}, closed = false;
+  let draft, comparison, page = {}, closed = false;
 
   function dispatch(edit, fields = {}) {
     if (closed) return;
@@ -38,10 +38,15 @@ export function editorController({ path, request, mutate, draw, saved, catalog, 
         names: Object.fromEntries(entries.map(([id, m]) => [id, m.name])) } };
   }
 
+  function reset(data) {
+    dispatch('load', { machine: service ? machine : new URLSearchParams(query).get('machine') ?? '', service,
+      config: data.config, raw: service ? data.raw : undefined, urls: service ? data.urls : {} });
+    comparison = undefined;
+  }
+
   async function load() {
     try {
-      dispatch('load', { machine: service ? machine : new URLSearchParams(query).get('machine') ?? '', service,
-        ...await configuration(machine, service) });
+      reset(await configuration(machine, service));
     } catch (error) { draft = undefined; page = { error: error.message }; }
     draw(true);
   }
@@ -73,7 +78,8 @@ export function editorController({ path, request, mutate, draw, saved, catalog, 
 
   async function compare() {
     try {
-      dispatch('compare', await configuration(draft.machineId, draft.serviceId));
+      comparison = await configuration(draft.machineId, draft.serviceId);
+      dispatch('compare', comparison);
     } catch (error) { dispatch('compare', { error: error.message }); }
     draw();
     document.querySelector('.editor .notice')?.scrollIntoView({ block: 'center' });
@@ -140,9 +146,11 @@ export function editorController({ path, request, mutate, draw, saved, catalog, 
         URL.revokeObjectURL(a.href);
         break;
       }
-      case 'pause': return save(true);
       case 'compare': return compare();
-      case 'discard': if (confirm('Discard your edits and load the latest saved version?')) return load(); break;
+      case 'discard':
+        if (!draft.canRetry || !confirm('Discard your edits and load the latest saved version?')) return;
+        reset(comparison);
+        return draw(true);
       default:
         dispatch(edit, { index: Number(index), header: Number(header), kind, id });
     }

@@ -22,7 +22,7 @@ namespace dashboard
 }
 @derive(std.Json) priv struct Dashboard {
     route: str = "", visit: u64 = 0, flash: str = "", live: bool = false, busy: bool = false,
-    snapshot: Option<View> = .None, sequence: u64 = 0, polling: u64 = 0,
+    snapshot: Option<View> = .None, lastSuccess: i64 = 0, sequence: u64 = 0, polling: u64 = 0,
     charts: Map<str,ChartState> = Map.new<str,ChartState>(), prefs: Preferences = Preferences {},
 }
 
@@ -129,6 +129,7 @@ priv fn received(mut d: Dashboard, a: Input, data: std.json.Cursor, mut f: Frame
             if a.error == "" {
                 let next = data.decode<View>() ?? return
                 d.snapshot = .Some(next)
+                d.lastSuccess = a.now
                 d.live = true
                 refresh_charts(mut d, mut f)
             }
@@ -212,8 +213,10 @@ priv struct Session { state: Dashboard, pending: str = "" }
     if session.pending == "" {
         let f = Frame {}
         let json = std.json.Cursor.new(input)
+        let expired = session.state.live && a.now - session.state.lastSuccess >= 15000
+        if expired { session.state.live = false }
         dashboard_update(mut session.state, a, json.field("data") ?? json, mut f)
-        if a.action != "tick" && a.action != "visible" && a.action != "submit" && f.restore == "" {
+        if expired || (a.action != "tick" && a.action != "visible" && a.action != "submit" && f.restore == "") {
             f.html = dashboard_html(session.state, a, f.navigate)
         }
         session.pending = std.json.encode(f)

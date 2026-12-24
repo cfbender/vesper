@@ -90,6 +90,36 @@ test('retry after a partial save uses the machine revision without recreating it
   assert.ok(!editor.dirty());
 });
 
+test('discard after a 409 uses the compared revision without overwriting the next edit', async t => {
+  globalThis.document = { querySelector: () => null };
+  globalThis.confirm = () => true;
+  t.after(() => { delete globalThis.document; delete globalThis.confirm; });
+  let reads = 0;
+  const editor = editorController({ openDraft, path: '/services/lab/cloud/edit', catalog: { list: [] }, draw() {},
+    request: async () => {
+      const revision = ++reads === 1 ? 'initial' : 'compared';
+      const cloud = { name: revision, description: '', notifications: true, paused: false, icon: '', depends_on: [],
+        maintenance: [], checks: { web: { ...defaultCheck(), url: 'https://example.org/' } } };
+      return { revision, machines: { lab: { name: 'Lab', services: { cloud } } }, defaults: check.policy, writable: true, sources: {} };
+    },
+    mutate: async () => { throw Object.assign(new Error('Conflict'), { status: 409 }); },
+  });
+  t.after(editor.close);
+  await editor.load();
+  editor.input({ name: 'service.name', value: 'Mine' });
+  await editor.save(false);
+  assert.ok(editor.view().draft.canRetry);
+  const discard = editor.click({ edit: 'discard' });
+  assert.equal(editor.view().draft.service.name, 'compared');
+  assert.equal(editor.dirty(), false);
+  editor.input({ name: 'service.name', value: 'Next edit' });
+  await discard;
+  assert.equal(reads, 2);
+  assert.equal(editor.view().draft.service.name, 'Next edit');
+  assert.equal(editor.view().draft.revision, 'compared');
+  assert.ok(editor.dirty());
+});
+
 test('editor escapes draft markup and preserves file references in YAML', async () => {
   const editor = await newEditor();
   editor.input({ name: 'service.name', value: `'><script>bad()</script>` });
@@ -229,6 +259,30 @@ test('a pending reload stays locked when the initial config request fails', t =>
   assert.equal(send('reload').requests.length, 0);
   assert.match(reply(reload, null, 'Invalid YAML').html, /Invalid YAML/);
   assert.equal(send('reload').requests.length, 1);
+});
+
+test('live health expires during a pending poll and recovers from receipt time', t => {
+  const { send } = browser(t);
+  const [request] = send('tick', { now: now + 5000 }).requests;
+  assert.equal(send('tick', { now: now + 14999 }).html, '');
+  const expired = send('tick', { now: now + 15000 });
+  assert.match(expired.html, /last known/);
+  assert.deepEqual(expired.requests, []);
+  assert.doesNotMatch(send('response', { now: now + 20000, request, data: view }).html, /last known/);
+  assert.doesNotMatch(send('draw', { now: now + 34999 }).html, /last known/);
+  const resumed = send('visible', { now: now + 35000 });
+  assert.match(resumed.html, /Live connection lost/);
+  assert.equal(resumed.requests[0].path, 'snapshot');
+});
+
+test('actions check freshness even before the first tick after sleep', t => {
+  const { send } = browser(t);
+  const frame = send('recheck', { service: service.id, now: now + 16000 });
+  assert.deepEqual(frame.requests, []);
+  assert.match(frame.html, /last known/);
+  const editor = browser(t);
+  editor.send('navigate', { path: '/services/new' });
+  assert.equal(editor.send('submit', { now: now + 16000 }).submit, false);
 });
 
 test('late snapshots cannot overwrite recovery or re-enable offline actions', t => {

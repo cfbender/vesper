@@ -16,8 +16,10 @@ const catalog = {
 };
 
 async function request(path, options) {
+  // Draft probes run under the server's configured check timeouts.
+  const signal = path === 'draft/test' ? undefined : AbortSignal.timeout(10000);
   const response = await fetch(`/api/${path}`, {
-    mode: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000), ...options,
+    mode: 'same-origin', cache: 'no-store', signal, ...options,
   });
   const text = await response.text();
   if (!response.ok) {
@@ -122,7 +124,7 @@ function send(action, fields = {}, reset = false) {
     }
   }
   for (const effect of frame.requests) execute(effect);
-  if (frame.submit) editor?.save(false);
+  if (frame.submit) editor?.save(fields.paused ?? false);
   if (!frame.html) return;
   const navigated = frame.navigate || reset;
   const template = document.createElement('template');
@@ -162,6 +164,7 @@ root.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
   const d = button.dataset;
+  if (d.edit === 'pause') return send('submit', { paused: true });
   if (d.edit) return editor?.click(d);
   if (d.range || d.action) send(d.action ?? 'range', { ...d, seconds: Number(root.querySelector('#duration')?.value ?? 3600) });
 });
