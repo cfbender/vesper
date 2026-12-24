@@ -1,0 +1,333 @@
+namespace dashboard
+
+priv fn tenth(n: f64) -> str {
+    let t = (n * 10.0 + 0.5).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+priv fn latency(ms: f64) -> str {
+    if ms < 0.0 { return "—" }
+    if ms < 1000.0 { return "${(ms + 0.5).to_i64()} ms" }
+    if ms < 10000.0 { return "${tenth(ms / 1000.0)} s" }
+    "${(ms / 1000.0 + 0.5).to_i64()} s"
+}
+
+priv fn uptime(p: i64, f: i64) -> str {
+    if p + f == 0 { return "—" }
+    let n = p * 10000 / (p + f)
+    if n % 100 == 0 { return "${n / 100}%" }
+    if n % 10 == 0 { return "${n / 100}.${n / 10 % 10}%" }
+    "${n / 100}.${n / 10 % 10}${n % 10}%"
+}
+
+priv fn count_text(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    "${count_text(n / 1000)},${n / 100 % 10}${n / 10 % 10}${n % 10}"
+}
+
+priv fn window_label(seconds: i64) -> str {
+    match seconds {
+        3600 => "Last hour", 86400 => "24 hours", 604800 => "7 days", 2592000 => "30 days",
+        31536000 => "1 year", _ => duration(seconds),
+    }
+}
+
+priv fn uptime_tiles(c: Check) -> str {
+    let tiles: Vec<str> = []
+    if c.stats is .Some(stats) {
+        for i in 0..stats.windows.len() {
+            let w = stats.windows[i]
+            let noun = if c.kind == "push" { "heartbeat" } else { "sample" }
+            let suffix = if w.passes == 1 { "" } else { "s" }
+            let sub = if w.failures > 0 { "${count_text(w.failures)} of ${count_text(w.passes + w.failures)} failed" }
+                else if w.passes == 0 { "no samples" } else { "${count_text(w.passes)} $noun$suffix" }
+            tiles.push("<div class='tile'><dt>${window_label(w.seconds)}</dt><dd>${uptime(w.passes, w.failures)}</dd><dd class='tile-sub'>$sub</dd></div>")
+        }
+    } else {
+        let periods: Vec<i64> = [3600, 86400, 604800, 2592000, 31536000]
+        for i in 0..periods.len() { tiles.push("<div class='tile'><dt>${window_label(periods[i])}</dt><dd>…</dd></div>") }
+    }
+    std.text.join(tiles, "")
+}
+
+priv fn daily_uptime(name: str, days: Vec<i64>, stats: Stats) -> str {
+    if days.is_empty() { return "" }
+    let bars: Vec<str> = []
+    let sampled = 0i64
+    let bad = 0i64
+    for i in 0..days.len() {
+        let p = 0i64
+        let f = 0i64
+        for j in 0..stats.hours.len() {
+            let h = stats.hours[j]
+            if h.hour >= days[i] && (i + 1 == days.len() || h.hour < days[i + 1]) {
+                p += h.passes
+                f += h.failures
+            }
+        }
+        let total = p + f
+        if total > 0 { sampled += 1 }
+        if f > 0 { bad += 1 }
+        let tone = if total == 0 { "none" } else if f == 0 { "ok" } else if f * 100 <= total { "partial" } else { "failed" }
+        let title = if total == 0 { "no samples" } else { "${uptime(p, f)} · $f failed of $total" }
+        bars.push("<span class='$tone' data-day='${days[i]}' title='$title'></span>")
+    }
+    let suffix = if sampled == 1 { "" } else { "s" }
+    let summary = if sampled == 0 { "No samples yet" } else if bad == 0 { "$sampled day$suffix without failures" } else { "$bad of $sampled days with failures" }
+    let label = "$name daily uptime, last ${days.len()} days: $sampled days with samples, $bad with failures"
+    let strip = "<div class='history daily' role='img' aria-label='$label'>${std.text.join(bars, "")}</div>"
+    "<div class='sectionline subhead'><h4>Daily uptime</h4></div>$strip<div class='legend'><span><time data-date='${days[0]}'></time> – today</span><span>$summary</span></div>"
+}
+
+priv fn sample_history(name: str, samples: Vec<Sample>) -> str {
+    if samples.is_empty() { return "<p class='note'>No samples recorded yet.</p>" }
+    let n = std.num.min<u64>(40, samples.len())
+    let start = samples.len() - n
+    let failed = 0u64
+    let bars: Vec<str> = []
+    let rows: Vec<str> = []
+    for i in 0..n {
+        let s = samples[start + i]
+        if !s.healthy { failed += 1 }
+        let color = if s.healthy { "ok" } else { "failed" }
+        bars.push("<span data-i='$i' class='$color' data-at='${s.at}' data-ms='${s.latency_ms}' data-message='${esc(s.message)}'></span>")
+        let row = samples[samples.len() - 1 - i]
+        let tone = if row.healthy { "good" } else { "bad" }
+        let result = if row.healthy { "Passed" } else { "Failed" }
+        let msg = if row.message == "" { "—" } else { esc(row.message) }
+        rows.push("<tr><td>${clock(row.at)}</td><td><span class='tag $tone'>${dot(tone, 10)}$result</span></td><td>${row.latency_ms} ms</td><td class='evidence'>$msg</td></tr>")
+    }
+    let strip = "<div class='history-wrap'><div class='history' role='img' aria-label='$name history: $n recent samples, $failed failed'>${std.text.join(bars, "")}</div></div>"
+    let legend = "<div class='legend'><span>${clock(samples[start].at)} – ${clock(samples[samples.len() - 1].at)}</span><span>${n - failed} passed · $failed failed</span></div>"
+    let head = "<thead><tr><th scope='col'>Time</th><th scope='col'>Result</th><th scope='col'>Latency</th><th scope='col'>Evidence</th></tr></thead>"
+    "<div class='history-block'>$strip$legend<details class='samples'><summary>Show samples</summary><div class='table-scroll'><table>$head<tbody>${std.text.join(rows, "")}</tbody></table></div></details></div>"
+}
+
+priv fn check_events(events: Vec<Event>, now: i64) -> str {
+    if events.is_empty() { return "<p class='note'>No state changes recorded yet.</p>" }
+    let items: Vec<str> = []
+    for i in 0..events.len() {
+        if i == 6 {
+            let suffix = if events.len() == 7 { "" } else { "s" }
+            items.push("</ol><details class='samples'><summary>Show ${events.len() - 6} older event$suffix</summary><ol class='timeline events' start='7'>")
+        }
+        let e = events[i]
+        let until = if i == 0 { now } else { events[i - 1].at }
+        let tail = if i == 0 { " so far" } else { "" }
+        items.push("<li>${clock(e.at)}<div>${badge(e.health, true)} <span class='muted'>for ${duration((until - e.at + 500) / 1000)}$tail</span><div class='evidence'>${esc(e.message)}</div></div></li>")
+    }
+    let end = if events.len() > 6 { "</details>" } else { "" }
+    "<ol class='timeline events'>${std.text.join(items, "")}</ol>$end"
+}
+
+// Negative values denote missing latency; zero milliseconds is a valid result.
+priv struct Slot {
+    at: i64, avg: f64 = -1.0, low: i64 = -1, high: i64 = -1,
+    passes: i64 = 0, failed: i64 = 0, weight: i64 = 0, sum: f64 = 0.0, x: f64 = 0.0,
+}
+
+priv fn chart_step(peak: f64) -> f64 {
+    let raw = peak / 3.0
+    let p = 0.1f64
+    while p * 10.0 <= raw { p *= 10.0 }
+    if raw <= p { return p }
+    if raw <= 2.0 * p { return 2.0 * p }
+    if raw <= 2.5 * p { return 2.5 * p }
+    if raw <= 5.0 * p { return 5.0 * p }
+    10.0 * p
+}
+
+priv fn plot_y(ms: f64, top: f64) -> str { tenth(166.0 - ms / top * 156.0) }
+
+priv fn response_svg(slots: Vec<Slot>, from: i64, span: i64, slot_ms: i64, label: str, size: i64) -> str {
+    let plot = (size - 62).to_f64()
+    let peak = 1.0f64
+    let points: Vec<str> = []
+    let failures: Vec<str> = []
+    let width = if slot_ms == 0 { 3.0f64 } else { std.num.max<f64>(2.0, slot_ms.to_f64() / span.to_f64() * plot - 1.0) }
+    for s in slots {
+        if s.passes + s.failed == 0 { continue }
+        peak = std.num.max<f64>(peak, if s.high < 0 { s.avg } else { s.high.to_f64() })
+        let avg = if s.avg < 0.0 { "" } else { " · avg ${latency(s.avg)}" }
+        let range = if s.low < 0 || s.high < 0 { "" } else { " (${latency(s.low.to_f64())}–${latency(s.high.to_f64())})" }
+        points.push("<g data-x='${tenth(s.x)}' data-at='${s.at}' data-info='$avg$range' data-failed='${s.failed}'/>")
+        if s.failed > 0 {
+            let x = if slot_ms == 0 { s.x - 1.5 } else { 52.0 + (s.at - from).to_f64() / span.to_f64() * plot }
+            failures.push("<rect class='chart-fail' x='${tenth(x)}' y='160' width='${tenth(width)}' height='6' rx='1'/>")
+        }
+    }
+    let step = chart_step(peak)
+    let top = step
+    while top < peak { top += step }
+    let svg: Vec<str> = []
+    svg.push("<div class='chart'><p class='chart-readout' aria-hidden='true'>&nbsp;</p><svg width='$size' height='190' viewBox='0 0 $size 190' role='img' aria-label='$label'>")
+    let tick = 0.0f64
+    while tick <= top {
+        let y = plot_y(tick, top)
+        svg.push("<g class='chart-grid'><line x1='52' x2='${size - 10}' y1='$y' y2='$y'/><text x='44' y='$y' dy='0.32em' text-anchor='end'>${latency(tick)}</text></g>")
+        tick += step
+    }
+    let fmt = if span > 172800000 { "date" } else { "short" }
+    let ticks = std.num.max<i64>(2, std.num.min<i64>(6, (size - 62) / 110))
+    for i in 0..ticks.to_u64() {
+        let at = from + span * (2 * i.to_i64() + 1) / (2 * ticks)
+        let x = 52.0 + (i.to_f64() + 0.5) * plot / ticks.to_f64()
+        svg.push("<text class='chart-axis' x='${tenth(x)}' y='184' text-anchor='middle' data-$fmt='$at'></text>")
+    }
+    let line: Vec<str> = []
+    let dots: Vec<str> = []
+    let i = 0u64
+    while i < slots.len() {
+        if slots[i].avg < 0.0 { i += 1; continue }
+        let first = i
+        let band: Vec<str> = []
+        let complete = true
+        while i < slots.len() && slots[i].avg >= 0.0 {
+            let s = slots[i]
+            let op = if i == first { "M" } else { "L" }
+            let xy = "${tenth(s.x)},${plot_y(s.avg, top)}"
+            line.push("$op$xy")
+            if s.low < 0 || s.high < 0 { complete = false }
+            else { band.push("$op${tenth(s.x)},${plot_y(s.high.to_f64(), top)}") }
+            i += 1
+        }
+        if i == first + 1 {
+            dots.push("<circle class='chart-dot' cx='${tenth(slots[first].x)}' cy='${plot_y(slots[first].avg, top)}' r='2.5'/>")
+        } else if complete {
+            for j in first..i {
+                let s = slots[i - 1 - (j - first)]
+                band.push("L${tenth(s.x)},${plot_y(s.low.to_f64(), top)}")
+            }
+            svg.push("<path class='chart-band' d='${std.text.join(band, "")}Z'/>")
+        }
+    }
+    if !line.is_empty() { svg.push("<path class='chart-line' d='${std.text.join(line, "")}'/>") }
+    svg.push(std.text.join(dots, ""))
+    svg.push(std.text.join(failures, ""))
+    svg.push(std.text.join(points, ""))
+    svg.push("<line class='chart-cursor' y1='10' y2='166' style='display:none'/></svg></div>")
+    std.text.join(svg, "")
+}
+
+priv fn response_plot(c: Check, name: str, now: i64, size: i64) -> str {
+    let plot = (size - 62).to_f64()
+    let slots: Vec<Slot> = []
+    if c.range == 0 {
+        if c.history.is_empty() { return "<p class='note'>No samples recorded yet.</p>" }
+        let from = c.history[0].at
+        let span = std.num.max<i64>(60000, now - from)
+        let total = 0i64
+        let passed = 0i64
+        let low = 0i64
+        let high = 0i64
+        for s in c.history {
+            let x = 52.0 + (s.at - from).to_f64() / span.to_f64() * plot
+            if s.healthy {
+                if passed == 0 || s.latency_ms < low { low = s.latency_ms }
+                high = std.num.max<i64>(high, s.latency_ms)
+                total += s.latency_ms
+                passed += 1
+                slots.push(Slot { at: s.at, x, avg: s.latency_ms.to_f64(), passes: 1 })
+            } else { slots.push(Slot { at: s.at, x, failed: 1 }) }
+        }
+        let desc = if passed == 0 { "no passing samples" } else { "average ${latency(total.to_f64() / passed.to_f64())}, ${latency(low.to_f64())} to ${latency(high.to_f64())}" }
+        return response_svg(slots, from, span, 0, "$name response time, last ${slots.len()} samples: $desc, ${slots.len().to_i64() - passed} failed", size)
+    }
+    let stats = c.stats ?? return "<p class='note'>Loading…</p>"
+    let step = if c.range == 720 { 21600000i64 } else { 3600000i64 }
+    let span = c.range * 3600000
+    let from = now - now % 3600000 + 3600000 - span
+    let period = window_label(c.range * 3600)
+    for i in 0..(span / step).to_u64() {
+        let at = from + i.to_i64() * step
+        slots.push(Slot { at, x: 52.0 + (at + step / 2 - from).to_f64() / span.to_f64() * plot })
+    }
+    let any = false
+    for h in stats.hours {
+        if h.hour < from || h.hour >= from + span { continue }
+        let i = ((h.hour - from) / step).to_u64()
+        slots[i].passes += h.passes
+        slots[i].failed += h.failures
+        if h.passes + h.failures > 0 { any = true }
+        if h.latency_avg_ms is .Some(avg) {
+            slots[i].sum += avg * h.passes.to_f64()
+            slots[i].weight += h.passes
+            if h.latency_min_ms is .Some(lo) { if slots[i].low < 0 || lo < slots[i].low { slots[i].low = lo } }
+            if h.latency_max_ms is .Some(hi) { if hi > slots[i].high { slots[i].high = hi } }
+        }
+    }
+    if !any { return "<p class='note'>No samples in the last $period.</p>" }
+    for i in 0..slots.len() {
+        if slots[i].weight > 0 { slots[i].avg = slots[i].sum / slots[i].weight.to_f64() }
+    }
+    let desc = ""
+    for w in stats.windows {
+        if w.seconds == c.range * 3600 {
+            desc = ": average ${latency(w.latency_avg_ms ?? -1.0)}, ${latency((w.latency_min_ms ?? -1).to_f64())} to ${latency((w.latency_max_ms ?? -1).to_f64())}, ${w.failures} failed"
+        }
+    }
+    response_svg(slots, from, span, step, "$name response time over $period$desc", size)
+}
+
+priv fn check_card(c: Check, v: View) -> str {
+    let html: Vec<str> = []
+    let id = esc(c.id)
+    let name = if c.name == "" { id.clone() } else { esc(c.name) }
+    let push = c.kind == "push"
+    let kind = match c.kind { "http" => "HTTP", "tcp" => "TCP", _ => "Push" }
+    let p = c.policy
+    let message = if c.message == "" { "No result yet" } else { esc(c.message) }
+    html.push("<section class='card check' aria-labelledby='check-$id'><div class='sectionline'><h3 id='check-$id'>$name <span class='pill'>$kind</span></h3>${badge(c.health, v.live)}</div>")
+    html.push("<dl class='tiles'><div class='tile wide'><dt>Latest evidence</dt><dd class='evidence'>$message</dd></div>")
+    if !push {
+        let avg = "—"
+        let limits = "—"
+        if c.stats is .Some(stats) {
+            for w in stats.windows {
+                if w.seconds == 86400 {
+                    avg = latency(w.latency_avg_ms ?? -1.0)
+                    if w.latency_min_ms is .Some(lo) {
+                        if w.latency_max_ms is .Some(hi) { limits = "${latency(lo.to_f64())} – ${latency(hi.to_f64())}" }
+                    }
+                }
+            }
+        }
+        html.push("<div class='tile'><dt>Avg response · 24h</dt><dd>$avg</dd></div><div class='tile'><dt>Response range · 24h</dt><dd>$limits</dd></div>")
+    }
+    let last = if push { "Last heartbeat" } else { "Last checked" }
+    html.push("<div class='tile'><dt>$last</dt><dd>")
+    if c.last_checked == 0 { html.push("Never") } else {
+        html.push("<time data-at='${c.last_checked}'>${ago(c.last_checked, v.now)}</time>")
+        if !push {
+            if c.latency_ms is .Some(ms) { html.push("<span class='muted'> · ${latency(ms.to_f64())}</span>") }
+        }
+        if v.live && v.now - c.last_checked > p.stale_after_seconds * 1000 {
+            html.push("<span class='warn-text'> · older than ${duration(p.stale_after_seconds)}</span>")
+        }
+    }
+    html.push("</dd></div></dl>")
+    if c.error { html.push("<div class='notice bad'><p class='notice-title'>${dot("bad", 10)} Statistics unavailable</p></div>") }
+    html.push("<div class='sectionline subhead'><h4>Uptime</h4></div><dl class='tiles uptime'>${uptime_tiles(c)}</dl>")
+    if !push {
+        html.push("<div class='sectionline subhead'><h4>Response time</h4><div class='segmented compact' role='group' aria-label='$name response time range'>")
+        let ranges: Vec<i64> = [0, 24, 168, 720]
+        for r in ranges {
+            let text = if r == 0 { "Recent" } else { window_label(r * 3600) }
+            html.push("<button type='button' aria-pressed='${r == c.range}' data-range='$r' data-check='$id'>$text</button>")
+        }
+        html.push("</div></div>${response_plot(c, name, v.now, v.width)}")
+    }
+    if c.stats is .Some(stats) { html.push(daily_uptime(name, v.days, stats)) }
+    html.push("<div class='sectionline subhead'><h4>Recent samples</h4></div>${sample_history(name, c.history)}")
+    html.push("<div class='sectionline subhead'><h4>Events</h4></div>")
+    if c.stats is .Some(stats) { html.push(check_events(stats.events, v.now)) } else { html.push("<p class='note'>Loading…</p>") }
+    let fs = if c.failures == 1 { "" } else { "s" }
+    let ps = if c.successes == 1 { "" } else { "es" }
+    let streak = if c.failures > 0 { "${c.failures} consecutive failure$fs (Down at ${p.failure_threshold})" } else { "${c.successes} consecutive pass$ps" }
+    let policy = if push { "Stale after ${duration(p.stale_after_seconds)}" } else {
+        "Every ${duration(p.interval_seconds)} · ${p.failure_threshold} failures to Down · ${p.recovery_threshold} passes to recover · timeout ${duration(p.timeout_seconds)} · stale after ${duration(p.stale_after_seconds)}"
+    }
+    let perspective = if push { "Producer → Vesper: <code>POST /api/heartbeat/$id</code> with its bearer token" } else { "Vesper server → endpoint" }
+    html.push("<dl class='factgrid'><div><dt>Streak</dt><dd>$streak</dd></div><div><dt>Policy</dt><dd>$policy</dd></div><div><dt>Perspective</dt><dd>$perspective</dd></div></dl></section>")
+    std.text.join(html, "")
+}

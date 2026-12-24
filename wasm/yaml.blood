@@ -1,0 +1,66 @@
+namespace dashboard
+
+// Restrict the first character to exclude numbers, timestamps and YAML indicators.
+priv fn yaml_plain(s: str) -> bool {
+    if s.is_empty() || s.ends_with(" ") || s.ends_with(":") || s.contains(": ") { return false }
+    if !std.text.is_ascii_alpha(s.byte(0)) && !s.starts_with("_") && !s.starts_with("/") { return false }
+    for ch in s.chars() {
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+            ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == ':' || ch == ' ') { return false }
+    }
+    match std.text.ascii_lower_str(s) {
+        "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" => false
+        _ => true
+    }
+}
+
+priv fn yaml_string(s: str) -> str {
+    if yaml_plain(s) { return s.clone() }
+    // JSON escaping covers C0 controls, but YAML also reserves DEL and C1.
+    let quoted = std.json.encode(s)
+    let out = ""
+    for ch in quoted.chars() {
+        let code: u32 = ch
+        if code >= 127 && code <= 159 || code == 0x2028 || code == 0x2029 || code == 0xfffe || code == 0xffff {
+            out.push("\\u")
+            for shift in [12u64, 8u64, 4u64, 0u64] {
+                out.push_byte(std.enc.hex_digit_lower(code.to_u64() >> shift))
+            }
+        } else { out.push_char(ch) }
+    }
+    move out
+}
+
+// Append after a mapping colon or sequence dash. Only nonempty collections
+// start on a new line; a mapping can become empty after dropping nulls.
+priv fn yaml_value(value: std.json.Cursor, indent: str, mut out: str) fails { std.json.Bad, std.Malformed } {
+    let items = value
+    let start = out.len()
+    match value.kind()? {
+        .Object => {
+            while items.next_field()? is .Some(field) {
+                if field.value.kind()? is .Null { continue }
+                out.push("\n$indent${yaml_string(field.key_str()?)}:")
+                yaml_value(field.value, "$indent  ", mut out)?
+            }
+            if out.len() == start { out.push(" {}") }
+        }
+        .Array => {
+            while items.next_elem()? is .Some(item) {
+                out.push("\n$indent-")
+                yaml_value(item, "$indent  ", mut out)?
+            }
+            if out.len() == start { out.push(" []") }
+        }
+        .Str => out.push(" ${yaml_string(value.as_str()?)}")
+        _ => out.push(" ${std.bytes.to_str(value.raw()?)?}")
+    }
+}
+
+priv fn draft_yaml(id: str, json: str) -> str {
+    let key = if id.is_empty() { "service" } else { yaml_string(id) }
+    let out = "$key:"
+    yaml_value(std.json.Cursor.new(std.bytes.of_str(json)), "  ", mut out) ?? return ""
+    out.push("\n")
+    move out
+}

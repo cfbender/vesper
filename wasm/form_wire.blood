@@ -1,0 +1,61 @@
+namespace dashboard
+
+// Keep the JSON of fields the form does not expose. Values in these maps are
+// already encoded; only keys and typed edits need encoding on output.
+priv fn wire_fields(json: str) -> Map<str,str> fails { std.json.Bad } {
+    let fields = Map.new<str,str>()
+    if json == "" { return move fields }
+    let obj = std.json.Cursor.new(std.bytes.of_str(json))
+    while obj.next_field()? is .Some(pair) {
+        fields.insert(pair.key_str()?, std.text.from_utf8_slice(pair.value.raw()?) ?? return move fields)
+    }
+    move fields
+}
+
+priv fn wire_object(fields: Map<str,str>) -> str {
+    let parts: Vec<str> = []
+    for key in fields.keys() { parts.push("${std.json.encode(key)}:${fields.get(key) ?? "null"}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn wire_merge(json: str, original: str) -> Map<str,str> fails { std.json.Bad } {
+    let fields = wire_fields(original)?
+    let edits = wire_fields(json)?
+    for key in edits.keys() { fields.insert(key.clone(), edits.get(key) ?? "null") }
+    move fields
+}
+
+priv fn wire_secret(secret: EditSecret) -> str {
+    if secret.file is .Some(path) { return "{\"file\":${std.json.encode(path)}}" }
+    "{\"env\":${std.json.encode(secret.env ?? "")}}"
+}
+
+priv fn wire_check(c: EditCheck, original: str) -> str fails { std.json.Bad } {
+    let fields = wire_merge(std.json.encode(c.check), original)?
+    let headers = Map.new<str,str>()
+    for h in c.headers { headers.insert(h.name.clone(), wire_secret(h.ref)) }
+    fields.insert("headers", wire_object(headers))
+    if c.check.token is .Some(token) { fields.insert("token", wire_secret(token)) }
+    move wire_object(fields)
+}
+
+priv fn wire_service(d: FormState, mut probes: Map<str,str>) -> str fails { std.json.Bad } {
+    let fields = wire_merge(std.json.encode(d.service), d.original)?
+    let old = wire_fields(fields.get("checks") ?? "")?
+    let checks = Map.new<str,str>()
+    for c in d.checks {
+        let raw = if c.isNew { "" } else { old.get(c.id) ?? "" }
+        let json = wire_check(c, raw)?
+        probes.insert(c.key.clone(), json.clone())
+        checks.insert(c.id.clone(), move json)
+    }
+    fields.insert("checks", wire_object(checks))
+    wire_object(fields)
+}
+
+priv fn wire_machine(d: FormState) -> str fails { std.json.Bad } {
+    let fields = wire_fields(std.json.encode(d.newMachine))?
+    fields.insert("host_service", "null")
+    fields.insert("services", "{}")
+    wire_object(fields)
+}
