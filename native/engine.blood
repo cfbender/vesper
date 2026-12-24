@@ -1,6 +1,6 @@
 namespace native
 
-@derive(Copy, Eq) priv enum Action { Scheduled, Recheck, Silence, Until(i64), Resume, Acknowledge, Unacknowledge, Heartbeat(u64, bool, i64, u64) }
+@derive(Copy, Eq) priv enum Action { Scheduled, Recheck, Silence, Until(i64), Resume, Acknowledge(i64, bool), Heartbeat(u64, bool, i64, u64) }
 priv enum Job { Probe(Work), Resize(u64) }
 priv struct Work { index: u64, due: Vec<u64>, action: Action, service: Service, background_delivery: bool }
 priv struct Batch { due: Vec<u64>, action: Action, observations: Vec<Option<Observation>> = [] }

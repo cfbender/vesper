@@ -8,10 +8,12 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from queue import Queue
+from threading import Event, Thread
 
 
 def exercise(root):
@@ -42,7 +44,9 @@ machines:
             data = response.read()
             assert response.status == status, (path, response.status, data[:150])
             assert token.encode() not in data
-            if status >= 400:
+            if status == 503:
+                assert response.getheader('Retry-After') == '1'
+            elif status >= 400 and path.startswith('/api/'):
                 assert json.loads(data)['error']
             if response.getheader('Content-Type') == 'image/png':
                 return data
@@ -122,8 +126,16 @@ machines:
                 'config.machine.save', 'config.service.save', 'config.reload']
             assert reader.execute("SELECT count(*) FROM samples WHERE target LIKE 'draft/%'").fetchone() == (0,)
         messages = []
+        started = Queue()
+        gate = Event()
 
         class Hook(BaseHTTPRequestHandler):
+            def do_GET(self):
+                started.put(self.path)
+                gate.wait(8)
+                self.send_response(200)
+                self.end_headers()
+
             def do_POST(self):
                 messages.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
                 self.send_response(200)
@@ -132,7 +144,7 @@ machines:
 
         with ThreadingHTTPServer(('127.0.0.1', 0), Hook) as hook:
             Thread(target=hook.serve_forever, daemon=True).start()
-            config.write_text('''network: {allowed_cidrs: [127.0.0.1/32]}
+            fixture = '''network: {allowed_cidrs: [127.0.0.1/32]}
 notifications:
   dashboard_url: https://example.invalid
   channels:
@@ -140,10 +152,18 @@ notifications:
 machines:
   lab:
     services:
-      first: {checks: {beat: {kind: push, token: {env: TEST_BEAT}}}}
+      first:
+        checks:
+          get: {kind: http, enabled: GET_ENABLED, timeout_seconds: 10, url: 'http://127.0.0.1:PORT/probe'}
+          beat: {kind: push, enabled: PUSH_ENABLED, token: {env: TEST_BEAT}}
       second: {checks: {beat: {kind: push, token: {env: TEST_BEAT}}}}
-'''.replace('PORT', str(hook.server_port)))
-            request('/api/config/reload', 'POST', **headers)
+'''.replace('PORT', str(hook.server_port))
+
+            def reload_checks(http=True, push=True):
+                config.write_text(fixture.replace('GET_ENABLED', str(http).lower()).replace('PUSH_ENABLED', str(push).lower()))
+                request('/api/config/reload', 'POST', **headers)
+
+            reload_checks(http=False)
             wait(lambda: request('/api/snapshot')['notifications'])
             request('/api/notifications/local_hook/test', 'POST', **headers)
             assert messages.pop()['status'] == 'test'
@@ -155,6 +175,72 @@ machines:
                 assert all(f'lab/{name}' in str(messages) for name in ['first', 'second'])
                 messages.clear()
             wait(lambda: 'accepted' in request('/api/snapshot')['notifications'][0]['status'])
+            url = f'http://127.0.0.1:{hook.server_port}/probe'
+            draft = {'checks': {'slow': {'kind': 'http', 'url': url, 'timeout_seconds': 10}}}
+            with ThreadPoolExecutor(2) as pool:
+                tests = []
+                try:
+                    for _ in range(2):
+                        tests.append(pool.submit(request, '/api/draft/test', 'POST', draft, **headers))
+                        assert started.get(timeout=2) == '/probe'
+                    request('/api/draft/test', 'POST', draft, 503, **headers)
+                    request('/api/notifications/local_hook/test', 'POST', {}, 503, **headers)
+                    request('/api/heartbeat/lab/second/beat', 'POST', {'healthy': True}, Authorization=f'Bearer {token}')
+                    assert request('/api/snapshot')['notifications']
+                finally:
+                    gate.set()
+                assert all(t.result()['results']['slow']['healthy'] for t in tests)
+            request('/api/draft/test', 'POST', {'checks': checks}, **headers)
+
+            # Hold an active probe across two different incidents for the same service.
+            reload_checks()
+            assert started.get(timeout=2) == '/probe'
+            wait(lambda: not any(request('/native/v1/snapshot')['busy']))
+
+            def push(healthy):
+                request('/api/heartbeat/lab/first/beat', 'POST', {'healthy': healthy}, Authorization=f'Bearer {token}')
+
+            push(False)
+            wait(lambda: messages)
+            first = request('/api/snapshot')['incidents'][0]['id']
+            gate.clear()
+            try:
+                request('/api/services/lab/first/recheck', 'POST', {}, **headers)
+                assert started.get(timeout=2) == '/probe'
+                request(f'/api/incidents/{first}/acknowledge', 'POST', {'acknowledged': True}, **headers)
+                push(True)
+                push(False)
+            finally:
+                gate.set()
+            wait(lambda: len(messages) >= 3)
+            current = request('/api/snapshot')['incidents'][0]
+            assert current['id'] != first and current['acknowledged_at'] is None, current
+            assert all(e['message'] != 'Acknowledged' for e in current['events'])
+            native_ack = '/native/v1/services/lab/first/acknowledge/'
+            request(native_ack + str(first), 'POST', status=404, **{'X-Vesper-Client': 'native'})
+            request(native_ack + str(current['id']), 'POST', status=202, **{'X-Vesper-Client': 'native'})
+            wait(lambda: request('/api/snapshot')['incidents'][0]['acknowledged_at'])
+            reload_checks(http=False, push=False)
+            wait(lambda: len(messages) >= 4)
+            assert 'CLOSED (no enabled checks)' in messages[-1]['lines'][0], messages[-1]
+            reload_checks()
+            assert started.get(timeout=2) == '/probe'
+            wait(lambda: not any(request('/native/v1/snapshot')['busy']))
+            latest = request('/api/snapshot')['incidents'][0]
+            assert latest['id'] == current['id'] and latest['resolved_at'] is not None, latest
+
+            def push_states():
+                services = request('/api/snapshot')['machines'][0]['services']
+                return {c['id']: c['health'] for s in services for c in s['checks'] if c['kind'] == 'push'}
+
+            assert push_states() == {'lab/first/beat': 'stale', 'lab/second/beat': 'healthy'}
+            push(True)
+            assert push_states()['lab/first/beat'] == 'healthy'
+            config.write_text(config.read_text().replace('kind: push, enabled:', 'kind: push, grace_seconds: 12, enabled:'))
+            request('/api/config/reload', 'POST', **headers)
+            wait(lambda: push_states()['lab/first/beat'] == 'stale')
+            push(False)
+            assert request('/api/snapshot')['incidents'][0]['id'] != current['id']
             hook.shutdown()
         print('Heartbeat authentication, missed deadline, statistics, draft isolation, editor revisions and reload OK')
     finally:

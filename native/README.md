@@ -83,7 +83,9 @@ curl http://127.0.0.1:18769/native/v1/snapshot
 curl -X POST -H 'X-Vesper-Client: native' http://127.0.0.1:18769/native/v1/services/lab/media/recheck
 ```
 
-Replace `recheck` with `silence`, `resume`, `acknowledge` or `unacknowledge`. HTTP 202 means queued in memory. Check the next snapshots for the result. Acknowledgement applies to the current open incident. The server rejects requests with an Origin header or a Host other than its numeric loopback address and port. The client header prevents simple browser form submissions and is not a credential.
+Replace `recheck` with `silence`, `resume`, `acknowledge/<outage>` or `unacknowledge/<outage>`. Use the snapshot's `outage` ID. Omitting the ID targets the incident open when the server receives the request. HTTP 202 means queued in memory. Check the next snapshots for the result. A queued acknowledgement expires if the incident closes. The server rejects requests with an Origin header or a Host other than its numeric loopback address and port. The client header prevents simple browser form submissions and is not a credential.
+
+Draft probes and notification tests share two dedicated workers. When both are busy, additional tests receive HTTP 503 with `Retry-After: 1`. The daemon continues to accept heartbeats while tests run.
 
 ## Watch a real outage and recovery in one process
 

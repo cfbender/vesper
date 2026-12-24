@@ -23,6 +23,15 @@ priv fn reload(mut api: Api) -> bool needs { OpenSSL, std.sys.Fs } {
     true
 }
 
+priv fn same_check(old: Config, c: Config) -> bool {
+    old.enabled && !old.paused && old.kind == c.kind && old.name == c.name &&
+        old.interval == c.interval && old.timeout == c.timeout && old.stale == c.stale &&
+        old.failures == c.failures && old.recoveries == c.recoveries &&
+        old.token == c.token && old.grace == c.grace && old.url == c.url &&
+        old.probe.host == c.probe.host && old.port == c.port && old.expected == c.expected &&
+        old.body == c.body && old.probe.follow_redirects == c.probe.follow_redirects && old.probe.headers == c.probe.headers
+}
+
 priv fn update_config(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>) needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     if api.pending.is_none() && now >= api.next_read {
@@ -33,24 +42,26 @@ priv fn update_config(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>)
     if api.pending.is_none() || api.app.busy.contains(true) { return }
     for actions in api.app.actions { if !actions.is_empty() { return } }
     let .Some(next) = api.pending else { return }
-    let ready = std.sync.Shared.with_mutex<str, bool>(store, |mut path: str| -> bool { reconcile_incidents(path, next.services, false) ?? false })
-    if !ready { api.error = "Could not reconcile incidents"; api.pending = .None; return }
     let app = dashboard(next.services)
+    let previous = Map.new<str, (u64, u64)>()
+    for j in 0..api.services.len() {
+        for old in api.services[j].checks { previous.insert(old.key.clone(), (j, old.position)) }
+    }
+    let stale: Vec<str> = []
     for i in 0..next.services.len() {
-        for j in 0..api.services.len() {
-            if next.services[i].id != api.services[j].id { continue }
-            for check in next.services[i].checks {
-                if check.kind != "push" || check.paused || !check.enabled { continue }
-                for old in api.services[j].checks {
-                    if old.key == check.key && old.kind == "push" && !old.paused && old.enabled && old.interval == check.interval && old.grace == check.grace {
-                        app.samples[i].due[check.position] = api.app.samples[j].due[old.position]
-                    }
-                }
+        for check in next.services[i].checks {
+            if check.paused || !check.enabled { continue }
+            if (try previous.get(check.key)) is .Ok((j, k)) && same_check(api.services[j].checks[k], check) {
+                if check.kind == "push" { app.samples[i].due[check.position] = api.app.samples[j].due[k] }
+            } else {
+                stale.push(check.key.clone())
             }
         }
         // Load persisted readings even when every check is waiting for its producer.
         app.actions[i].push(.Scheduled)
     }
+    let ready = std.sync.Shared.with_mutex<str, bool>(store, |mut path: str| -> bool { reconcile_incidents(path, next.services, false, stale) ?? false })
+    if !ready { api.error = "Could not reconcile incidents"; api.pending = .None; return }
     api.services = next.services.clone()
     api.source = next.source.clone()
     api.revision = revision(api.source)
@@ -75,7 +86,7 @@ priv fn manage(mut api: Api, path: str, req: http.WireRequest, rx: [u8]) -> http
             }
         } else if sample.open && path == "/api/incidents/${sample.outage}/acknowledge" {
             let body = http.body_value<AckRequest>(req, rx) ?? return http.Response.status(400)
-            action = if body.acknowledged { .Acknowledge } else { .Unacknowledge }
+            action = .Acknowledge(sample.outage, body.acknowledged)
         } else if path != "$root/recheck" { continue }
         if api.app.actions[i].len() >= 64 { return http.Response.status(503) }
         api.app.actions[i].push(action)

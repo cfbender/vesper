@@ -202,7 +202,7 @@ impl ui.App<Msg> for Dashboard {
             }
             v.row("summary", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.button_box("history", if app.changes { "State changes  ▾" } else { "Incidents  ▾" }, .fixed(158.0), .fixed(34.0), action, Msg.Toggle)
-                if !app.offline && s.open { v.button_box("ack", if s.acknowledged { "Undo ack" } else { "Acknowledge" }, .fixed(133.0), .fixed(34.0), action, Msg.Run(if s.acknowledged { .Unacknowledge } else { .Acknowledge })) }
+                if !app.offline && s.open { v.button_box("ack", if s.acknowledged { "Undo ack" } else { "Acknowledge" }, .fixed(133.0), .fixed(34.0), action, Msg.Run(.Acknowledge(s.outage, !s.acknowledged))) }
                 v.spacer("space", .Fill, .Hug)
                 v.text("mail", if quiet { "Muted until ${stamp(s.silence)[11..16]} UTC" } else { s.mail }, if s.mail == "SMTP failed" || quiet { accent } else { hint })
                 if !app.offline { v.button_box("silence", if quiet { "Unmute" } else { "Silence 1h" }, .fixed(108.0), .fixed(34.0), action, Msg.Run(if quiet { .Resume } else { .Silence })) }

@@ -177,7 +177,7 @@ priv fn record(service: Service, path: str, observations: Vec<Option<Observation
     let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id)]
     let active = db.query_params("SELECT id FROM outages WHERE target=? AND resolved IS NULL", key.view_of())?
     let was_open = !active.is_empty()
-    record_action(mut db, service.id, action, now, was_open)?
+    if !(action is .Acknowledge(_, _)) { record_action(mut db, service.id, action, now, was_open)? }
     let s = Snapshot {}
     let latest = 0i64
     for i in 0..service.checks.len() {
@@ -198,7 +198,9 @@ priv fn record(service: Service, path: str, observations: Vec<Option<Observation
     let closed = was_open && s.health == "Healthy"
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stamp(now)), bsqlite.OwnedVal.text(service.id)]
     if opened { let _ = db.exec_params("INSERT INTO outages(opened,target) VALUES(?,?)", params.view_of())? }
-    if closed || (was_open && s.health == "Paused" && !service.checks[0].paused) {
+    let disabled = was_open && s.health == "Paused" && !service.checks[0].paused
+    if disabled { incident_event(mut db, service.id, now, "Closed: service has no enabled checks")? }
+    if closed || disabled {
         let _ = db.exec_params("UPDATE outages SET resolved=? WHERE target=? AND resolved IS NULL", params.view_of())?
     }
     if action == .Silence || action == .Resume || action is .Until(_) {
@@ -224,14 +226,17 @@ priv fn record(service: Service, path: str, observations: Vec<Option<Observation
         if s.open { s.outage = outage }
         let id: Vec<bsqlite.OwnedVal> = [.Int(outage)]
         if s.open {
-            if action == .Acknowledge {
-                let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements VALUES(?)", id.view_of())?
-                let ack: Vec<bsqlite.OwnedVal> = [.Int(outage), .Int(now)]
-                let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements_at VALUES(?,?)", ack.view_of())?
-            }
-            if action == .Unacknowledge {
-                let _ = db.exec_params("DELETE FROM acknowledgements WHERE outage=?", id.view_of())?
-                let _ = db.exec_params("DELETE FROM acknowledgements_at WHERE outage=?", id.view_of())?
+            // A heartbeat can close and reopen the service while an acknowledgement waits.
+            if action is .Acknowledge(target, value) && target == outage {
+                record_action(mut db, service.id, action, now, true)?
+                if value {
+                    let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements VALUES(?)", id.view_of())?
+                    let ack: Vec<bsqlite.OwnedVal> = [.Int(outage), .Int(now)]
+                    let _ = db.exec_params("INSERT OR IGNORE INTO acknowledgements_at VALUES(?,?)", ack.view_of())?
+                } else {
+                    let _ = db.exec_params("DELETE FROM acknowledgements WHERE outage=?", id.view_of())?
+                    let _ = db.exec_params("DELETE FROM acknowledgements_at WHERE outage=?", id.view_of())?
+                }
             }
             s.acknowledged = !db.query_params("SELECT outage FROM acknowledgements WHERE outage=?", id.view_of())?.is_empty()
         }
