@@ -1,0 +1,171 @@
+namespace native
+
+priv struct Alert { outage: i64, event: str, recipient: str, index: u64 }
+
+priv fn dependency_hold(mut db: bsqlite.Database, service: Service, s: Snapshot, now: i64, recipient: str, demo: bool) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    if service.checks[0].depends.is_empty() { return false }
+    let id: Vec<bsqlite.OwnedVal> = [.Int(s.outage)]
+    let incident = db.query_params("SELECT opened FROM outages WHERE id=?", id.view_of())?
+    let opened = string_cell(incident, 0, 0)?
+    for parent in service.checks[0].depends {
+        if opened > stamp(now - 300) {
+            let name: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(parent)]
+            if !db.query_params("SELECT target FROM suspect_services WHERE target=?", name.view_of())?.is_empty() { return true }
+        }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(parent), bsqlite.OwnedVal.text(opened)]
+        let rows = db.query_params("SELECT resolved,id FROM outages WHERE target=? AND (resolved IS NULL OR resolved >= ?) ORDER BY id DESC LIMIT 1", key.view_of())?
+        if rows.is_empty() { continue }
+        let .Some(.Text(raw)) = rows.cell(0, 0) else {
+            // The demo has always held children of any down parent. Configured
+            // channels hold only later incidents for an already informed recipient.
+            if demo { return true }
+            let args: Vec<bsqlite.OwnedVal> = [.Int(integer(rows, 0, 1)?), bsqlite.OwnedVal.text(recipient)]
+            let marks = db.query_params("SELECT sent FROM deliveries WHERE outage=? AND recipient=? AND sent IS NOT NULL", args.view_of())?
+            if !marks.is_empty() && opened > stamp(integer(marks, 0, 0)?) { return true }
+            continue
+        }
+        let recovered = (std.time.parse_rfc3339(std.text.from_utf8_slice(raw)?) ?? continue).ns / 1000000000
+        if now >= recovered + 300 { continue }
+        for i in 0..service.checks.len() {
+            let c = service.checks[i]
+            if c.enabled && !c.paused && c.kind != "push" && s.readings[i].at <= recovered { return true }
+        }
+    }
+    false
+}
+
+priv fn recipient_ready(mut db: bsqlite.Database, recipient: str, now: i64, version: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now)]
+    if !db.query_params("SELECT delay FROM delivery_backoff WHERE recipient=? AND until_at>?", key.view_of())?.is_empty() { return false }
+    let limits: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now), bsqlite.OwnedVal.text(version)]
+    db.query_params("SELECT recipient FROM delivery_limits WHERE recipient=? AND (retry_until>? OR rejected_revision=?)", limits.view_of())?.is_empty()
+}
+
+// Re-evaluate current state, never replay a failed Down once the outage closes.
+// Drain the oldest outstanding recovery first, even outside the UI history limit.
+priv fn pending_alerts(mut db: bsqlite.Database, service: Service, s: Snapshot, smtp: u16, now: i64) -> Option<Vec<Alert>>
+    needs { OpenSSL, std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let c = service.checks[0]
+    if c.paused || s.silence > now || maintenance(c.windows, now) { return .None }
+    let alerts: Vec<Alert> = []
+    let count = if smtp != 0 { 1u64 } else { c.channels.channels.len() }
+    for i in 0..count {
+        let recipient = if smtp != 0 { "smtp-demo:$smtp" } else { recipient_key(c.channels.channels[i]) }
+        if !recipient_ready(mut db, recipient, now, c.channels.revision)? { continue }
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), bsqlite.OwnedVal.text(service.id)]
+        let recovery = db.query_params("""
+            SELECT d.outage FROM deliveries d JOIN outages o ON o.id=d.outage
+            WHERE d.recipient=? AND o.target=? AND d.sent IS NOT NULL AND d.recovered IS NULL
+              AND o.resolved IS NOT NULL ORDER BY d.outage LIMIT 1
+            """, args.view_of())?
+        if !recovery.is_empty() {
+            alerts.push(Alert { outage: integer(recovery, 0, 0)?, event: "Recovered", recipient: move recipient, index: i })
+            continue
+        }
+        if !s.open { continue }
+        let id: Vec<bsqlite.OwnedVal> = [.Int(s.outage), bsqlite.OwnedVal.text(recipient)]
+        let marks = db.query_params("SELECT coalesce(reminded,sent) FROM deliveries WHERE outage=? AND recipient=? AND sent IS NOT NULL", id.view_of())?
+        if marks.is_empty() {
+            if !dependency_hold(mut db, service, s, now, recipient, smtp != 0)? {
+                alerts.push(Alert { outage: s.outage, event: "Down", recipient: move recipient, index: i })
+            }
+        } else if !s.acknowledged && c.channels.reminder_seconds > 0 && now >= integer(marks, 0, 0)? + c.channels.reminder_seconds.to_i64() {
+            alerts.push(Alert { outage: s.outage, event: "Reminder", recipient: move recipient, index: i })
+        }
+    }
+    if alerts.is_empty() { .None } else { .Some(move alerts) }
+}
+
+// Manual tests can retry a rejected revision and bypass transient backoff,
+// but a provider's Retry-After applies even to an explicit test.
+priv fn test_delay(path: str, recipient: str, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now)]
+    let rows = db.query_params("SELECT retry_until FROM delivery_limits WHERE recipient=? AND retry_until>?", key.view_of())?
+    let _ = db.exec("COMMIT")?
+    if rows.is_empty() { 0 } else { integer(rows, 0, 0)? - now }
+}
+
+priv fn save_test_outcome(path: str, recipient: str, verdict: DeliveryResult, now: i64, version: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?
+    channel_outcome(mut db, recipient, verdict, now, version, false)?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn channel_outcome(mut db: bsqlite.Database, recipient: str, verdict: DeliveryResult, now: i64, version: str, automatic: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    match verdict {
+        .Accepted => {
+            let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient)]
+            let _ = db.exec_params("DELETE FROM delivery_backoff WHERE recipient=?", key.view_of())?
+            let _ = db.exec_params("DELETE FROM delivery_limits WHERE recipient=?", key.view_of())?
+        }
+        .RetryAfter(seconds) => {
+            // Clamp before converting an untrusted u64 to the last second of year 9999.
+            let until = now + std.num.min<u64>(seconds, (253402300799i64 - now).to_u64()).to_i64()
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(until)]
+            let _ = db.exec_params("INSERT INTO delivery_limits(recipient,retry_until) VALUES(?,?) ON CONFLICT(recipient) DO UPDATE SET retry_until=excluded.retry_until", args.view_of())?
+        }
+        .Rejected => {
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), bsqlite.OwnedVal.text(version)]
+            let _ = db.exec_params("INSERT INTO delivery_limits(recipient,rejected_revision) VALUES(?,?) ON CONFLICT(recipient) DO UPDATE SET rejected_revision=excluded.rejected_revision", args.view_of())?
+        }
+        .Transient => {
+            if !automatic { return }
+            let retry: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now + 5), .Int(now)]
+            let _ = db.exec_params("""
+                INSERT INTO delivery_backoff VALUES(?,5,?) ON CONFLICT(recipient) DO UPDATE SET
+                  delay=min(delay*2,600), until_at=?+min(delay*2,600)
+                """, retry.view_of())?
+        }
+    }
+}
+
+priv fn save_alert(path: str, port: u16, alert: Alert, verdict: DeliveryResult, now: i64, version: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_digest(path, port, [alert.clone()], verdict, now, version)?
+}
+
+priv fn save_digest(path: str, port: u16, alerts: Vec<Alert>, verdict: DeliveryResult, now: i64, version: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?
+    channel_outcome(mut db, alerts[0].recipient, verdict, now, version, true)?
+    let success = true
+    for alert in alerts { if !mark_delivery(mut db, port, alert, verdict, now)? { success = false } }
+    let _ = db.exec("COMMIT")?
+    success
+}
+
+priv fn mark_delivery(mut db: bsqlite.Database, port: u16, alert: Alert, verdict: DeliveryResult, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id: Vec<bsqlite.OwnedVal> = [.Int(alert.outage), bsqlite.OwnedVal.text(alert.recipient)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO deliveries(outage,recipient) VALUES(?,?)", id.view_of())?
+    if verdict is .Accepted {
+        let column = match alert.event { "Down" => "sent", "Recovered" => "recovered", _ => "reminded" }
+        let mark: Vec<bsqlite.OwnedVal> = [.Int(now), .Int(alert.outage), bsqlite.OwnedVal.text(alert.recipient)]
+        let _ = db.exec_params("UPDATE deliveries SET $column=?,failed=NULL WHERE outage=? AND recipient=?", mark.view_of())?
+    } else {
+        let mark: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(alert.event), .Int(alert.outage), bsqlite.OwnedVal.text(alert.recipient)]
+        let _ = db.exec_params("UPDATE deliveries SET failed=? WHERE outage=? AND recipient=?", mark.view_of())?
+    }
+    // Preserve the old one-row-per-event view without allowing a later success
+    // to hide another recipient's outstanding failure for that event.
+    let event: Vec<bsqlite.OwnedVal> = [.Int(alert.outage), bsqlite.OwnedVal.text(alert.event)]
+    let accepted = db.query_params("SELECT recipient FROM deliveries WHERE outage=? AND failed=? LIMIT 1", event.view_of())?.is_empty()
+    if accepted && alert.event == "Recovered" {
+        let key: Vec<bsqlite.OwnedVal> = [.Int(alert.outage)]
+        // A recipient still waiting its turn is neither a success nor a failure.
+        if !db.query_params("SELECT 1 FROM deliveries WHERE outage=? AND sent IS NOT NULL AND recovered IS NULL LIMIT 1", key.view_of())?.is_empty() {
+            let _ = db.exec_params("DELETE FROM alerts WHERE outage=? AND event=?", event.view_of())?
+            return true
+        }
+    }
+    let args: Vec<bsqlite.OwnedVal> = [.Int(alert.outage), .Int(port.to_i64()), bsqlite.OwnedVal.text(alert.event), .Int(flag(accepted))]
+    let _ = db.exec_params("INSERT OR REPLACE INTO alerts VALUES(?,?,?,?)", args.view_of())?
+    accepted
+}

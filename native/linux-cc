@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Blood 0.0.19's Linux UI emits .deplibs records using file-scope GNU asm.
+# Allow those only for the pinned UI package, never for arbitrary dependencies.
+set -eu
+ui=84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f
+for source in "$@"; do
+    case "$source" in
+        */.blood/pkgs/"$ui"/linux/*.c)
+            args=()
+            for arg in "$@"; do
+                if [[ $arg != -fno-gnu-inline-asm ]]; then args+=("$arg"); fi
+            done
+            exec clang -I/usr/local/include/blood-uapi "${args[@]}"
+            ;;
+    esac
+done
+exec clang "$@"

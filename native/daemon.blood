@@ -1,0 +1,351 @@
+namespace native
+
+@derive(std.Json) priv struct CheckView {
+    key: str, name: str, kind: str, target: str, interval: u64, timeout: u64,
+    stale: u64, failures: i64, recoveries: i64, windows: Vec<Window>,
+}
+@derive(std.Json) priv struct ServiceView { id: str, machine: str, service: str, checks: Vec<CheckView> }
+@derive(std.Json) priv struct Fleet { services: Vec<ServiceView>, samples: Vec<Snapshot>, busy: Vec<bool>, writable: bool }
+
+priv fn service_view(s: Service) -> ServiceView {
+    let checks: Vec<CheckView> = []
+    for c in s.checks {
+        let target = match c.kind {
+            "tcp" => "${c.probe.host}:${c.port}"
+            "push" => "Every ${c.interval}s + ${c.grace}s grace"
+            _ => c.url.split("?")[0].clone()
+        }
+        checks.push(CheckView { key: c.key.clone(), name: c.name.clone(), kind: c.kind.clone(), target: move target,
+            interval: c.interval, timeout: c.timeout, stale: c.stale, failures: c.failures, recoveries: c.recoveries, windows: c.windows.clone() })
+    }
+    ServiceView { id: s.id.clone(), machine: s.machine.clone(), service: s.service.clone(), checks: move checks }
+}
+
+priv struct Api {
+    app: Dashboard, host: str, services: Vec<Service>, source: str, filename: str, local: bool,
+    started: str, revision: str, error: str = "", writable: bool, csrf: str,
+    next_read: u64 = 0, pending: Option<Replacement> = .None, proxied: bool = false, demo_mail: bool = false,
+}
+
+priv fn action_path(id: str, action: Action) -> str {
+    let verb = match action {
+        .Recheck => "recheck", .Silence => "silence", .Resume => "resume",
+        .Acknowledge(target, true) => "acknowledge/$target", .Acknowledge(target, false) => "unacknowledge/$target", _ => ""
+    }
+    "/native/v1/services/$id/$verb"
+}
+
+@derive(std.Json) priv struct Heartbeat { healthy: bool }
+@derive(std.Json) priv struct Receipt { accepted: bool }
+
+// Called with the API mutex held. Only the scheduler and heartbeat handler
+// publish daemon snapshots, in the same order as their SQLite commits.
+priv fn commit_batch(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, i: u64, move batch: Batch) -> bool
+    needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
+    let service = api.services[i].clone()
+    evaluate_push(service, api.app.samples[i].due, mut batch)
+    service.checks[0].channels.channels = []
+    let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut file: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+        try record(service, file, batch.observations, batch.action, 0)
+    })
+    let .Some((sample, _)) = move saved else { return false }
+    sample.due = move batch.due
+    api.app.samples[i] = move sample
+    true
+}
+
+priv fn recheck_dependents(mut api: Api, i: u64) {
+    if api.pending.is_some() { return }
+    for j in 0..api.services.len() {
+        if api.services[j].checks[0].depends.contains(api.services[i].id) && !api.app.actions[j].contains(.Recheck) {
+            api.app.actions[j].push(.Recheck)
+        }
+    }
+}
+
+priv fn heartbeat(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let auth = http.header_str_opt(req, rx, "authorization") ?? ""
+    if !auth.starts_with("Bearer ") { return http.Response.status(401) }
+    for i in 0..api.services.len() {
+        for c in api.services[i].checks {
+            if c.kind != "push" || c.paused || !c.enabled || path != "/api/heartbeat/${c.key}" { continue }
+            let .Some(secret) = read_secret(c.token) else { return http.Response.status(401) }
+            if !secure_equal(auth, "Bearer $secret") { return http.Response.status(401) }
+            let content = http.header_str_opt(req, rx, "content-type") ?? ""
+            if content.split(";")[0] != "application/json" { return http.Response.status(415) }
+            let body = http.body_value<Heartbeat>(req, rx) ?? return http.Response.status(400)
+            // The local SMTP demo still records in its foreground worker.
+            if api.demo_mail && api.app.busy[i] { return http.Response.status(503) }
+            let action = Action.Heartbeat(c.position, body.healthy, std.sys.Clock.wall().ns / 1000000000, std.sys.Clock.now())
+            let batch = Batch { due: api.app.samples[i].due.clone(), action }
+            for check in api.services[i].checks { batch.observations.push(.None) }
+            let was_open = api.app.samples[i].open
+            if !commit_batch(mut api, store, i, move batch) { return http.Response.status(503) }
+            if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+            if api.demo_mail && !api.app.actions[i].contains(.Scheduled) { api.app.actions[i].push(.Scheduled) }
+            return http.Response.json(200, Receipt { accepted: true })
+        }
+    }
+    http.Response.status(401)
+}
+
+priv fn route(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, req: http.WireRequest, rx: [u8]) -> http.Response
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+    let host = http.header_str_opt(req, rx, "host") ?? ""
+    let origin = http.header_str_opt(req, rx, "origin") ?? ""
+    let expected = if api.proxied { "https://${api.host}" } else { "http://${api.host}" }
+    if !origin.is_empty() && origin != expected { return http.Response.status(403) }
+    if (http.header_str_opt(req, rx, "sec-fetch-site") ?? "") == "cross-site" { return http.Response.status(403) }
+    let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
+    if api.proxied && path.starts_with("/native/") { return http.Response.status(403) }
+    // A trusted proxy may rewrite Host to its upstream socket. Origin and
+    // CSRF still use the configured public authority, never forwarded headers.
+    if !api.proxied && host != api.host { return http.Response.status(403) }
+    if req.head.method is .Get {
+        if path == "/healthz" { return http.Response.json(200, Liveness { status: "ok" }) }
+        if path == "/api/config" { return edit_route(api, path, req, rx) }
+        if path == "/api/notifications/kinds" { return http.Response.ok(provider_catalog()).with_content_type("application/json") }
+        if path == "/api/csrf" { return http.Response.json(200, Csrf { token: api.csrf.clone() }) }
+        if path == "/api/snapshot" {
+            return std.sync.Shared.with_mutex<str, http.Response>(store, |mut db: str| -> http.Response { web_snapshot(api, db) })
+        }
+        if path.starts_with("/api/checks/") && path.ends_with("/stats") {
+            for service in api.services {
+                for check in service.checks {
+                    if path == "/api/checks/${check.key}/stats" {
+                        return std.sync.Shared.with_mutex<str, http.Response>(store, |mut db: str| -> http.Response { stats_response(db, check.key) })
+                    }
+                }
+            }
+            return http.Response.status(404)
+        }
+        if path == "/api/icons" || path.starts_with("/icons/uploads/") { return icon_route(path, req, rx) }
+        if path == "/native/v1/snapshot" {
+            let fleet = Fleet { services: api.app.configs.clone(), samples: api.app.samples.clone(), busy: api.app.busy.clone(), writable: api.writable }
+            for i in 0..fleet.samples.len() { fleet.samples[i].due = [] }
+            return http.Response.json(200, fleet)
+        }
+        return static_asset(path)
+    }
+    if req.head.method is .Post || req.head.method is .Put {
+        if api.pending.is_some() && !(req.head.method is .Put) { return http.Response.status(503) }
+        if req.head.method is .Post && path.starts_with("/api/heartbeat/") { return heartbeat(mut api, store, path, req, rx) }
+        let native = path.starts_with("/native/v1/") && origin.is_empty() && (http.header_str_opt(req, rx, "x-vesper-client") ?? "") == "native"
+        if !native && (origin.is_empty() || !secure_equal(http.header_str_opt(req, rx, "x-vesper-csrf") ?? "", api.csrf)) { return http.Response.status(403) }
+        if req.head.method is .Put {
+            let response = edit_route(api, path, req, rx)
+            if response.status == 200 && !reload(mut api) { return http.Response.status(500) }
+            return move response
+        }
+        if path == "/api/icons" { return upload_icon(req, rx) }
+        if path == "/api/draft/test" { return test_draft(api, req, rx) }
+        if path.starts_with("/api/notifications/") && path.ends_with("/test") { return test_channel(api, path, store) }
+        if path == "/api/config/reload" {
+            if !reload(mut api) { return http.Response.status(400) }
+            return http.Response.json(200, Message { message: "Configuration validated" })
+        }
+        if path.starts_with("/api/") { return manage(mut api, path, req, rx) }
+        for i in 0..api.app.configs.len() {
+            let outage = api.app.samples[i].outage
+            let actions: Vec<Action> = [.Recheck, .Silence, .Resume, .Acknowledge(outage, true), .Acknowledge(outage, false)]
+            for action in actions {
+                let expected = action_path(api.app.configs[i].id, action)
+                if path != expected && !(action is .Acknowledge(_, _) && "$path/$outage" == expected) { continue }
+                if action is .Acknowledge(_, _) && !api.app.samples[i].open { return http.Response.status(409) }
+                if !api.app.actions[i].contains(action) { api.app.actions[i].push(action) }
+                return http.Response.status(202)
+            }
+        }
+    }
+    http.Response.status(404)
+}
+
+// http.WorkerHandler cannot forward std.sys.Env. Scoped workers inherit the
+// immutable environment snapshot and use the reactor's connection generations.
+priv linear struct TestJob { job: http.OffloadJob<http.Outcome>, request: http.Request }
+
+priv layer TestLane(owner: u64, queue: http.OffloadQueue<http.Outcome>, jobs: std.sync.Channel<TestJob>): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { queue.is_closed() }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool { wake.release(); id == owner }
+    fn release_reactor(id: u64) { if id == owner { queue.close() } }
+    fn in_flight() -> u64 { queue.in_flight() }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { queue.drain_into(mut out) }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let slot = try queue.try_submit(conn)
+        match move slot {
+            .Err(err) => .Err((err, move req))
+            .Ok(job) => {
+                // The queue permit bounds all queued, running and completed work.
+                match jobs.try_send(TestJob { job: move job, request: move req }) {
+                    .Ok(_) => .Ok(())
+                    .Err(err) => {
+                        let back = match move err { .Full { item } => move item, .Closed { item } => move item }
+                        let TestJob { job: unused, request } = move back
+                        unused.cancel()
+                        .Err((http.Overloaded { in_flight: queue.in_flight(), max_in_flight: queue.max_in_flight(), retry_after_secs: .Some(1) }, move request))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn outbound_tests(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, jobs: std.sync.Channel<TestJob>)
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+    loop {
+        let work = jobs.recv() ?? return
+        let TestJob { job, request } = move work
+        let copy = std.sync.Shared.with_mutex<Api, Api>(state, |mut api: Api| -> Api { api.clone() })
+        let req = request.wire()
+        let answer = route(mut copy, store, req, request.rx.view_of())
+        let result = finish_response(store, req, request.rx.view_of(), move answer)
+        request.rx.zeroize()
+        let _ = job.complete(move result)
+    }
+}
+
+priv layer Server(move state: std.sync.Shared<std.sync.Mutex<Api>>, move store: std.sync.Shared<std.sync.Mutex<str>>): http.Exchange
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/api/draft/test", 1, .Worker {})?
+        b.add_with_plan(.Post, "/api/notifications/{channel}/test", 2, .Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut request: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let req = request.wire()
+        let rx = request.rx.view_of()
+        let answer = std.sync.Shared.with_mutex<Api, http.Response>(state, |mut api: Api| -> http.Response {
+            route(mut api, store, req, rx)
+        })
+        if answer.status == 200 && req.head.method is .Put {
+            // Let the scheduler commit before the caller refreshes. Never hold
+            // its mutex while waiting for a worker or a configuration swap.
+            let until = std.sys.Clock.now() + 2000000000
+            while std.sys.Clock.now() < until {
+                let pending = std.sync.Shared.with_mutex<Api, bool>(state, |mut api: Api| -> bool {
+                    api.pending.is_some()
+                })
+                if !pending { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+            }
+        }
+        finish_response(store, req, rx, move answer)
+    }
+}
+
+priv fn finish_response(store: std.sync.Shared<std.sync.Mutex<str>>, req: http.WireRequest, rx: [u8], move answer: http.Response) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
+    if answer.status == 200 && (req.head.method is .Put || req.head.method is .Post) {
+        let logged = std.sync.Shared.with_mutex<str, bool>(store, |mut file: str| -> bool { (try audit_management(file, path, answer)) is .Ok(_) })
+        if !logged { answer = http.Response.json(500, EditorError { error: "Action completed but audit logging failed" }) }
+    }
+    if path.starts_with("/api/") && answer.status >= 400 && !answer.content_type.starts_with("application/json") {
+        let error = match answer.status {
+            401 => "Invalid heartbeat credentials", 403 => "Access denied", 404 => "Not found",
+            413 => "Request too large", 415 => "Expected application/json", 503 => "Busy, retry shortly",
+            500 => "Internal server error", _ => "Invalid request"
+        }
+        answer = http.Response.json(answer.status, EditorError { error })
+    }
+    let scripts = if path == "/wasm/" { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
+    let safe = answer.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "${scripts}default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    .Reply(move safe)
+}
+
+priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, stop: std.sync.Channel<bool>)
+    needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let ok = std.sync.Shared.with_mutex<Api, bool>(state, |mut api: Api| -> bool {
+            while results.try_recv() is .Ok(update) {
+                let i = update.index
+                let was_open = api.app.samples[i].open
+                if update.batch is .Some(batch) {
+                    if !commit_batch(mut api, store, i, batch.clone()) { std.sys.Stdio.eprintln("Could not persist probe results"); return false }
+                    api.app.busy[i] = false
+                } else if !receive(mut api.app, move update) { return false }
+                if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+            }
+            let old = api.services[0].checks[0].concurrency
+            update_config(mut api, store)
+            let desired = api.services[0].checks[0].concurrency
+            if desired != old {
+                // Activation waits for all outstanding jobs. Each idle worker
+                // consumes one stop marker before the new pool starts.
+                for i in 0..old { if jobs.send(.Resize(desired)) is .Err(_) { return false } }
+            }
+            let _ = refresh_time(mut api.app)
+            let _ = dispatch(mut api.app, api.services, jobs, api.pending.is_some(), true)
+            true
+        })
+        if !ok { stop.close(); break }
+        if !(stop.recv_timeout(50000000) is .Err(.Timeout)) { break }
+    }
+}
+
+priv fn serve_connections(raw: i32, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, stop: std.sync.Channel<bool>)
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    defer stop.close()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config { max_body: 2097152 + 8192 }, raw, 64)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let session = http.ExchangeSession.new()
+    defer session.close()
+    let queue = http.OffloadQueue.new<http.Outcome>(http.OffloadOptions { max_in_flight: 2, retry_after_secs: .Some(1) })
+    defer queue.release()
+    let jobs = std.sync.Channel.new<TestJob>(2)
+    defer jobs.close_drain(|move item: TestJob| { let TestJob { job, request } = move item; job.cancel() })
+    provide { Server(state.share(), store.share()), http.SseHub.None, http.PipeLane.None, TestLane(reactor.id(), queue, jobs) } {
+        let router = http.compile_exchange()?
+        defer http.WorkerLane.release_reactor(reactor.id())
+        defer reactor.release_pipe_lane()
+        scope {
+            let first = fork { outbound_tests(state, store, jobs) }
+            let second = fork { outbound_tests(state, store, jobs) }
+            while !(stop.try_recv() is .Err(.Closed)) {
+                reactor.wait_capped(std.sys.Clock.now() / 1000000, 20) ?? break
+                reactor.dispatch_exchange_sockets(sockets, router, session, date.now()) ?? break
+            }
+            jobs.close()
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+        }
+    }
+}
+
+priv fn daemon(move app: Dashboard, services: Vec<Service>, store: std.sync.Shared<std.sync.Mutex<str>>, port: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, filename: str, source: str, local: bool, listener: Listener, smtp: u16) -> u8
+    needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, IconDecoder } fails { std.sys.IoError } {
+    let fd = http.listen_on(listener.bind, port)?
+    defer std.sys.Net.close(move fd) ?? ()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let raw = fd.borrow().raw_fd()
+    let random = std.sys.Random.bytes(32) ?? return 1
+    let csrf = ""
+    std.enc.push_hex(mut csrf, random.view_of(), random.len())
+    let proxied = !listener.peers.is_empty()
+    let host = if proxied { listener.authority.clone() } else { "127.0.0.1:$port" }
+    let writable = (std.os.env("VESPER_CONFIG_READ_ONLY") ?? if listener.server { "false" } else { "true" }) == "false" && std.sys.Fs.lstat(filename)?.mode & 146u16 != 0
+    let api = Api { app: move app, host, proxied, demo_mail: smtp != 0, services: services.clone(), source: source.clone(), filename: filename.clone(), local,
+        started: stamp(std.sys.Clock.wall().ns / 1000000000), revision: revision(source), csrf, writable }
+    let state = std.sync.Shared.new_mutex<Api>(move api)
+    let stop = std.sync.Channel.new<bool>(1)
+    let public = std.sync.Channel.new<i32>(32)
+    provide { std.sys.Env.Snapshot, TrustedPeers(listener.peers.clone(), public) } {
+        scope {
+            let health = fork { public_loop(public) }
+            let timer = fork { schedule(state, store, jobs, results, stop) }
+            let notifier = fork { if smtp == 0 { notification_loop(state, store, stop) } }
+            serve_connections(raw, state, store, stop) ?? ()
+            public.close()
+            std.tasks.Task.join_ok(move health)
+            std.tasks.Task.join_ok(move notifier)
+            std.tasks.Task.join_ok(move timer)
+        }
+    }
+    std.sync.Channel.release(move public)
+    std.sync.Channel.release(move stop)
+    std.sync.Shared.release_mutex(move state)
+    1
+}

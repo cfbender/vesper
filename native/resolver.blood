@@ -1,0 +1,13 @@
+namespace native
+
+priv layer DeadlineDns(deadline: u64): std.sys.Dns needs { OpenSSL, std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let bytes = std.bytes.Bytes.zeroed(16 * 46)
+        let now = std.sys.Clock.now()
+        if now >= deadline { return [] }
+        let n = OpenSSL.resolve(std.bytes.of_str(host), deadline - now, mut bytes.slice_mut(0, 16 * 46))
+        if n == 0 || std.sys.Clock.now() >= deadline { return [] }
+        let answers = std.text.from_utf8_slice(bytes.view_range(0, n)) ?? return []
+        answers.trim().split("\n")
+    }
+}

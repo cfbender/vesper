@@ -1,0 +1,190 @@
+namespace dashboard
+
+@derive(std.Json) priv struct NetworkPolicy {
+    allowed_cidrs: Vec<str>, max_concurrent: i64, max_response_bytes: i64, private_ca_file: Option<str> = .None,
+}
+@derive(std.Json) priv struct SettingsConfig {
+    writable: bool, read_only_reason: Option<str> = .None, defaults: Policy, network: NetworkPolicy, sources: Vec<str>,
+}
+@derive(std.Json) priv struct NotificationField {
+    key: str, kind: str, help: str, required: bool, secret: bool, choices: Option<Vec<str>> = .None,
+    default: Option<str> = .None, example: Option<str> = .None,
+}
+@derive(std.Json) priv struct KindName { kind: str, name: str }
+@derive(std.Json) priv struct NotificationKind {
+    kind: str, name: str, docs: str, per_incident: bool, fields: Vec<NotificationField>,
+}
+@derive(std.Json) priv struct SettingsAction {
+    id: str = "", busy: bool = false, message: Option<str> = .None, error: Option<str> = .None,
+}
+@derive(std.Json) priv struct Settings {
+    config: Option<SettingsConfig> = .None, error: Option<str> = .None,
+    reload: SettingsAction = SettingsAction {}, tests: Vec<SettingsAction> = [],
+    kinds: Option<Vec<KindName>> = .None, kinds_error: Option<str> = .None, selected: Option<NotificationKind> = .None,
+}
+
+priv fn settings_notice(color: str, title: str, body: str) -> str {
+    "<div class='notice $color'><p class='notice-title'>${dot(color, 10)} $title</p><div class='notice-body'>$body</div></div>"
+}
+
+priv fn configuration(v: View, s: Settings) -> str {
+    let out = "<section class='card' aria-labelledby='cfg-title'><h2 id='cfg-title'>Configuration</h2>"
+    if s.error is .Some(err) { out.push(settings_notice("bad", "Could not load configuration", esc(err))) }
+    let rev = v.config_revision
+    let short = if rev.len() > 12 { esc(rev[..rev.floor_char_boundary(12)].clone()) } else { esc(rev) }
+    out.push("<dl class='factgrid'><div><dt>Running revision</dt><dd><code>$short</code></dd></div><div><dt>Editing</dt><dd>")
+    if s.config is .Some(config) {
+        if config.writable { out.push(incident_tag("good", "Writable")) }
+        else {
+            out.push(incident_tag("neutral", "Read-only"))
+            if config.read_only_reason is .Some(reason) { out.push("<p class='note'>${esc(reason)}</p>") }
+        }
+    } else { out.push("—") }
+    let invalid = v.config_error.is_some()
+    let status = if invalid { incident_tag("bad", "Error; last valid revision still active") } else { incident_tag("good", "Valid") }
+    out.push("</dd></div><div><dt>Status</dt><dd>$status</dd></div><div><dt>Engine started</dt><dd>")
+    if v.started_at == 0 { out.push("—") } else { out.push("<time data-time='${v.started_at}' data-full></time>") }
+    out.push("</dd></div></dl>")
+    if v.config_error is .Some(err) { out.push("<pre class='evidence block'>${esc(err)}</pre>") }
+    let button = if s.reload.busy { " disabled>Reloading…" } else { ">Reload configuration now" }
+    out.push("<div class='actions'><button class='btn' data-action='reload'$button</button></div><div aria-live='polite'>")
+    if s.reload.message is .Some(message) {
+        let text = if message.is_empty() { "The server re-read the configuration root." } else { esc(message) }
+        let note = if invalid { " (files have errors; last valid configuration kept)" } else { "" }
+        let color = if invalid { "bad" } else { "good" }
+        out.push(settings_notice(color, "Reload finished", "<p>$text Running revision: <code>$short</code>$note.</p>"))
+    }
+    if s.reload.error is .Some(err) { out.push(settings_notice("bad", "Reload failed", esc(err))) }
+    out.push("</div>")
+    if s.config is .Some(config) {
+        if !config.sources.is_empty() {
+            out.push("<details class='samples'><summary>Source files (${config.sources.len()})</summary><ul class='plain-list mono'>")
+            for file in config.sources { out.push("<li>${esc(file)}</li>") }
+            out.push("</ul></details>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn channel_row(c: Channel, tests: Vec<SettingsAction>) -> str {
+    let action = SettingsAction {}
+    for result in tests { if result.id == c.id { action = result.clone() } }
+    let tag = if c.status.starts_with("error") { incident_tag("bad", "Error") }
+        else if c.status.starts_with("ok") || c.status == "configured" { incident_tag("good", "Ready") }
+        else { incident_tag("warn", "Delayed") }
+    let id = esc(c.id)
+    let out = "<li class='channel'><div class='channel-head'><strong>$id</strong> <span class='note'>${esc(c.kind_name)}</span> $tag "
+    let button = if action.busy { " disabled>Sending…" } else { ">Send test message" }
+    out.push("<button class='btn' data-action='test-channel' data-channel='$id' aria-label='Send test message to $id'$button</button></div>")
+    out.push("<p class='evidence'>${esc(c.status)}</p><div aria-live='polite'>")
+    if action.message is .Some(message) {
+        out.push(settings_notice("good", "Test message accepted", "<p class='evidence'>${esc(message)}</p><p class='note'>Acceptance by the service is not a read receipt; check that it arrived.</p>"))
+    }
+    if action.error is .Some(err) { out.push(settings_notice("bad", "Test message failed", "<p class='evidence'>${esc(err)}</p>")) }
+    out.push("</div></li>")
+    out
+}
+
+priv fn example_value(name: str, f: NotificationField) -> str {
+    if f.secret { return "{ file: $name-${f.key.replace("_", "-")} }" }
+    let value = if f.kind == "bool" { "false" } else { "…" }
+    if f.choices is .Some(choices) { if !choices.is_empty() { value = choices[0].clone() } }
+    if f.default is .Some(d) { value = d.clone() }
+    if f.example is .Some(e) { value = e.clone() }
+    if f.kind == "list" { return "[$value]" }
+    value
+}
+
+priv fn channel_example(k: NotificationKind) -> str {
+    let name = k.kind.replace("_", "-")
+    let yaml = "notifications:\n  dashboard_url: https://vesper.example.lan\n  channels:\n    $name:\n      kind: ${k.kind}"
+    for required in [true, false] {
+        let prefix = if required { "" } else { "# " }
+        for f in k.fields {
+            if f.required == required { yaml.push("\n      $prefix${f.key}: ${example_value(name, f)}") }
+        }
+    }
+    esc(yaml)
+}
+
+priv fn field_description(f: NotificationField) -> str {
+    let value = if f.secret { "secret reference" } else { f.kind.clone() }
+    if !f.secret && f.kind == "choice" {
+        if f.choices is .Some(choices) { value = std.text.join(choices, " · ") }
+    }
+    if f.required { return "${esc(value)}, required" }
+    if f.default is .Some(d) { if !d.is_empty() { return "${esc(value)}, default ${esc(d)}" } }
+    "${esc(value)}, optional"
+}
+
+priv fn kind_reference(s: Settings) -> str {
+    let out = "<details class='samples' id='channel-kinds'><summary>Channel kinds"
+    if s.kinds is .Some(kinds) { out.push(" (${kinds.len()})") }
+    out.push("</summary>")
+    if s.kinds_error is .Some(err) { out.push(settings_notice("bad", "Could not load channel kinds", esc(err))) }
+    if s.selected is .Some(k) {
+        out.push("<div class='field'><label for='kind-select'>Kind</label><select id='kind-select'>")
+        if s.kinds is .Some(kinds) {
+            for item in kinds {
+                let selected = if item.kind == k.kind { " selected" } else { "" }
+                let suffix = if std.text.ascii_lower_str(item.name) == item.kind { "" } else { " (${esc(item.kind)})" }
+                out.push("<option value='${esc(item.kind)}'$selected>${esc(item.name)}$suffix</option>")
+            }
+        }
+        out.push("</select></div><p class='note'>")
+        if k.docs.starts_with("https://") || k.docs.starts_with("http://") {
+            out.push("<a href='${esc(k.docs)}' target='_blank' rel='noreferrer'>${esc(k.name)} API documentation</a>")
+        }
+        if k.per_incident { out.push(" · Sends one alert per incident and resolves it on recovery.") }
+        out.push("</p><pre class='block'>${channel_example(k)}</pre><div class='table-scroll'><table><thead><tr><th>Setting</th><th>Value</th><th>Description</th></tr></thead><tbody>")
+        for f in k.fields { out.push("<tr><td><code>${esc(f.key)}</code></td><td>${field_description(f)}</td><td>${esc(f.help)}</td></tr>") }
+        out.push("</tbody></table></div>")
+    }
+    out.push("</details>")
+    out
+}
+
+priv fn response_limit(n: i64) -> str {
+    if n < 1024 { return "$n B" }
+    let unit: i64 = if n < 1048576 { 1024 } else { 1048576 }
+    let label = if unit == 1024 { "KiB" } else { "MiB" }
+    if n % unit == 0 { return "${n / unit} $label" }
+    let tenths = (n * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10} $label"
+}
+
+priv fn settings_policy(p: Policy, n: NetworkPolicy) -> str {
+    let out = "<section class='card' aria-labelledby='policy-title'><h2 id='policy-title'>Check defaults</h2><p class='note'>Inherited by every check unless it overrides them. Edit in YAML.</p>"
+    out.push("<dl class='factgrid'><div><dt>Interval</dt><dd>${duration(p.interval_seconds)}</dd></div><div><dt>Timeout</dt><dd>${duration(p.timeout_seconds)}</dd></div>")
+    out.push("<div><dt>Failures to Down</dt><dd>${p.failure_threshold}</dd></div><div><dt>Passes to recover</dt><dd>${p.recovery_threshold}</dd></div><div><dt>Stale after</dt><dd>${duration(p.stale_after_seconds)}</dd></div></dl>")
+    out.push("<h2 id='net-title'>Network policy</h2><p class='note'>Checks may only reach allowed networks; loopback, link-local and cloud metadata addresses are always denied. Edit in YAML.</p>")
+    out.push("<dl class='factgrid'><div><dt>Allowed networks</dt><dd>")
+    if n.allowed_cidrs.is_empty() { out.push(incident_tag("warn", "None: every destination is denied")) }
+    else { out.push("<span class='mono'>${esc(std.text.join(n.allowed_cidrs, ", "))}</span>") }
+    out.push("</dd></div><div><dt>Concurrent probes</dt><dd>${n.max_concurrent}</dd></div><div><dt>Response limit</dt><dd>${response_limit(n.max_response_bytes)}</dd></div>")
+    let ca = n.private_ca_file ?? ""
+    let roots = if ca.is_empty() { "System roots only" } else { "<code>${esc(ca)}</code>" }
+    out.push("<div><dt>Private CA</dt><dd>$roots</dd></div></dl></section>")
+    out
+}
+
+priv fn settings_page(v: View) -> str {
+    let s = v.settings ?? Settings {}
+    let out = "<div class='heading'><div class='heading-main'><div><h1 tabindex='-1'>Settings</h1><p class='sub'>Configuration lives in YAML files. This page shows what is running.</p></div></div></div>"
+    out.push(configuration(v, s))
+    out.push("<section class='card' aria-labelledby='notify-title'><h2 id='notify-title'>Notifications</h2>")
+    if v.notifications.is_empty() {
+        out.push("<p class='note'>No notification channels are configured. Add channels under <code>notifications.channels</code> in your YAML. Every channel receives every incident notification. Credentials are secret references to environment variables or files in the secrets directory, never literal values.</p>")
+    } else {
+        out.push("<ul class='plain-list channels'>")
+        for c in v.notifications { out.push(channel_row(c, s.tests)) }
+        out.push("</ul>")
+    }
+    out.push(kind_reference(s))
+    out.push("</section>")
+    if s.config is .Some(config) { out.push(settings_policy(config.defaults, config.network)) }
+    out.push("<section class='card' aria-labelledby='access-title'><h2 id='access-title'>Access</h2><p>Warning: Vesper has no built-in login. Authentication at your reverse proxy is optional; without it, anyone who can reach Vesper has full administrator access. Restrict network access or configure authentication. Vesper cannot verify your proxy’s authentication setup.</p></section>")
+    out.push("<section class='card' aria-labelledby='credits-title'><h2 id='credits-title'>Credits</h2><p class='note'>Service logos: Homarr Labs Dashboard Icons, Apache License 2.0 (<a href='/icons/dashboard/LICENSE'>license</a>, <a href='/icons/dashboard/NOTICE.md'>notice</a>). Product names and logos are trademarks of their respective owners and imply no endorsement. Icons are served locally; Vesper makes no CDN requests.</p></section>")
+    out
+}

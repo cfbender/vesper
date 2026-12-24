@@ -1,0 +1,143 @@
+namespace native
+
+priv struct DockerSource { machine: str, endpoint: str, grants: Set<str> }
+priv struct DockerContainer { id: str, name: str, labels: Map<str, str> }
+
+priv fn docker_hex(id: str, size: u64) -> bool {
+    if id.len() != size { return false }
+    for i in 0..size { if std.enc.hex_nibble(id.byte(i)).is_none() { return false } }
+    true
+}
+
+priv fn docker_identity(mounts: str, hostname: str) -> str {
+    for line in mounts.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 5 || !(fields[4] == "/etc/hostname" || fields[4] == "/etc/hosts" || fields[4] == "/etc/resolv.conf") { continue }
+        let parts = fields[3].split("/")
+        for i in 1..parts.len() {
+            if parts[i - 1].ends_with("containers") && docker_hex(parts[i], 64) { return parts[i].clone() }
+        }
+    }
+    if docker_hex(hostname, 12) { hostname.clone() } else { "" }
+}
+
+priv fn docker_endpoint(endpoint: str) -> bool {
+    if endpoint.starts_with("unix:///") { return true }
+    if !endpoint.starts_with("tcp://") { return false }
+    let parts = std.text.rsplit_once(endpoint[6..endpoint.len()], ":") ?? return false
+    if parts.before.is_empty() || (std.num.parse_u16(parts.after) ?? 0u16) == 0 { return false }
+    for ch in parts.before.chars() {
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+            ch == '.' || ch == '-' || ch == '_' || ch == ':' || ch == '[' || ch == ']') { return false }
+    }
+    true
+}
+
+// Fail the whole scan on malformed or truncated JSON: a partial inventory must
+// never be interpreted as containers disappearing.
+priv fn docker_decode(body: str) -> Vec<DockerContainer> fails { std.json.Bad, InvalidConfig } {
+    let list = std.json.Cursor.new(std.bytes.of_str(body))
+    let containers: Vec<DockerContainer> = []
+    while list.next_elem()? is .Some(item) {
+        let id = item.field("Id")?.as_str()?
+        let name = if id.len() >= 12 && id.is_ascii() { id[0..12].clone() } else { id.clone() }
+        if item.get_field("Names")? is .Some(names) {
+            let values = names.decode<Vec<str>>()?
+            if values.len() > 0 { name = values[0].clone() }
+        }
+        if name.starts_with("/") { name = name[1..name.len()].clone() }
+        let labels = Map.new<str, str>()
+        if item.opt_field("Labels")? is .Some(map) {
+            while map.next_field()? is .Some(entry) {
+                let key = entry.key_str()?
+                if labels.contains(key) { fail InvalidConfig {} }
+                labels.insert(move key, entry.value.as_str()?)
+            }
+        }
+        containers.push(DockerContainer { id, name, labels })
+    }
+    if !list.at_end() { fail InvalidConfig {} }
+    move containers
+}
+
+// The HTTP package handles TCP. Unix sockets need their own framing; ask
+// Docker to close after this one GET, then require complete message framing.
+priv fn docker_http(raw: str) -> str fails { InvalidConfig } {
+    let split = std.text.split_once(raw, "\r\n\r\n") ?? fail InvalidConfig {}
+    if split.before.len() > 65536 { fail InvalidConfig {} }
+    let lines = split.before.split("\r\n")
+    if !(lines[0].starts_with("HTTP/1.1 200 ") || lines[0].starts_with("HTTP/1.0 200 ")) { fail InvalidConfig {} }
+    let chunked = false
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let h = std.text.split_once(lines[i], ":") ?? fail InvalidConfig {}
+        let key = std.text.ascii_lower_str(h.before)
+        if key == "content-length" {
+            if length.is_some() { fail InvalidConfig {} }
+            length = .Some(std.num.parse_u64(std.text.trim(h.after)) ?? fail InvalidConfig {})
+        } else if key == "transfer-encoding" {
+            if chunked || std.text.ascii_lower_str(std.text.trim(h.after)) != "chunked" { fail InvalidConfig {} }
+            chunked = true
+        }
+    }
+    let body = split.after
+    if !chunked {
+        if body.len() > 16777216 || (length ?? body.len()) != body.len() { fail InvalidConfig {} }
+        return body.clone()
+    }
+    if length.is_some() { fail InvalidConfig {} }
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let bytes = std.bytes.of_str(body)
+    loop {
+        let end = body.find_from("\r\n", at) ?? fail InvalidConfig {}
+        if end == at || end - at > 8 { fail InvalidConfig {} }
+        let n = 0u64
+        for i in at..end {
+            let part = std.enc.hex_nibble(bytes[i]) ?? fail InvalidConfig {}
+            n = n * 16 + part.to_u64()
+        }
+        at = end + 2
+        if at + n + 2 > body.len() || out.len() + n > 16777216 || bytes[at + n] != 13 || bytes[at + n + 1] != 10 { fail InvalidConfig {} }
+        if n == 0 {
+            if at + 2 != body.len() { fail InvalidConfig {} }
+            return out.to_str() ?? fail InvalidConfig {}
+        }
+        out.push_bytes(bytes[at..at + n])
+        at += n + 2
+    }
+}
+
+priv fn docker_unix(path: str) -> str needs { std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, InvalidConfig, std.Malformed } {
+    let deadline = std.sys.Clock.now() + 10000000000
+    let fd = std.sys.Unix.connect(path)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, b"GET /containers/json?all=true HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= 17825792 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { fail InvalidConfig {} }
+        if std.sys.Net.recv_upto(fd, mut bytes, 65536)? == 0 { return docker_http(bytes.to_str()?)? }
+    }
+    fail InvalidConfig {}
+}
+
+priv fn docker_read(endpoint: str) -> Option<Vec<DockerContainer>> needs { std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let body = if endpoint.starts_with("unix://") {
+        docker_unix(endpoint[7..endpoint.len()]) ?? return .None
+    } else {
+        let host = endpoint[6..endpoint.len()]
+        let request = http.ClientRequest.get("http://$host/containers/json?all=true")
+        request.timeout.total_ms = 10000
+        request.max_response_bytes = 16777216
+        let response = http.Client.execute(request) ?? return .None
+        if response.status != 200 { return .None }
+        response.body.to_str() ?? return .None
+    }
+    try docker_decode(body)
+}

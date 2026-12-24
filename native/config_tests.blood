@@ -1,0 +1,142 @@
+namespace native
+
+priv fn single_check(check: str) -> str {
+    "network: {allowed_cidrs: [10.1.2.128/25]}\nmachines: {lab: {services: {api: {checks: {ready: {$check}}}}}}"
+}
+
+priv fn rejects_config(source: str, local: bool) -> bool needs { OpenSSL } {
+    let parsed: Option<Vec<Config>> = try config(source, local)
+    parsed is .None
+}
+
+test "minimal HTTP check uses Rust defaults and ID display names" {
+    provide { OpenSSL } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        assert checks.len() == 1
+        let c = checks[0]
+        assert c.machine == "lab" && c.service == "api" && c.name == "ready"
+        assert c.id == "lab/api" && c.key == "lab/api/ready"
+        assert c.kind == "http" && c.url == "http://10.1.2.129/" && c.port == 80
+        assert c.ip.text() == "10.1.2.129" && c.expected == 200 && c.body.is_empty()
+        assert c.interval == 30 && c.timeout == 5 && c.stale == 90
+        assert c.failures == 3 && c.recoveries == 2 && c.max_bytes == 1048576
+        assert c.enabled && !c.paused && c.notifications
+    }
+}
+
+test "named checks stay contiguous in YAML order with independent targets and overrides" {
+    provide { OpenSSL } {
+        let checks = config("""
+            defaults: {interval_seconds: 15, recovery_threshold: 4}
+            network: {allowed_cidrs: [172.16.0.0/12, 192.168.5.0/24], max_response_bytes: 2048}
+            machines:
+              z:
+                name: Home lab
+                site: Basement
+                description: Test machine
+                services:
+                  store:
+                    name: Storage
+                    description: NAS
+                    icon: upload:nas.png
+                    paused: true
+                    notifications: false
+                    checks:
+                      ssh: {kind: tcp, host: 172.31.1.2, port: 22}
+                      api:
+                        kind: http
+                        name: ' Readiness '
+                        enabled: false
+                        url: 'http://192.168.5.6:8080/ready'
+                        expected_status: 201
+                        body_contains: ok
+                        follow_redirects: false
+                        interval_seconds: 4
+                        timeout_seconds: 2
+                        stale_after_seconds: 4
+                        failure_threshold: 1
+                        recovery_threshold: 1
+                  db:
+                    checks: {sql: {kind: tcp, host: 172.16.1.1, port: 5432}}
+              a:
+                services: {db: {checks: {sql: {kind: tcp, host: 172.16.1.2, port: 5432}}}}
+            """, false)?
+        assert checks.len() == 4
+        let tcp = checks[0]
+        assert tcp.key == "z/store/ssh" && tcp.kind == "tcp" && tcp.url.is_empty()
+        assert tcp.ip.text() == "172.31.1.2" && tcp.port == 22 && tcp.enabled
+        assert tcp.interval == 15 && tcp.timeout == 5 && tcp.recoveries == 4
+        let web = checks[1]
+        assert web.key == "z/store/api" && web.id == tcp.id && web.machine == "Home lab"
+        assert web.service == "Storage" && web.name == "Readiness" && web.paused && !web.enabled && !web.notifications
+        assert web.ip.text() == "192.168.5.6" && web.port == 8080 && web.expected == 201 && web.body == "ok"
+        assert web.interval == 4 && web.timeout == 2 && web.stale == 4 && web.max_bytes == 2048
+        assert web.failures == 1 && web.recoveries == 1
+        assert checks[2].key == "z/db/sql" && !checks[2].paused && checks[2].notifications
+        assert checks[3].key == "a/db/sql"
+    }
+}
+
+test "private CIDRs and explicit local opt-in are enforced even when disabled" {
+    provide { OpenSSL } {
+        let source = single_check("kind: tcp, host: 10.1.2.127, port: 443, enabled: false")
+        assert rejects_config(source, false)
+        assert !rejects_config(source.replace("/25", "/24"), false)
+        for range in ["10.0.0.0/7", "0.0.0.0/0", "10.0.0.0/8, 8.8.8.8/32"] {
+            assert !rejects_config(source.replace("10.1.2.128/25", range), false)
+        }
+        for range in ["10.1.2.127/33", "10.0.0.0/8, bad"] {
+            assert rejects_config(source.replace("10.1.2.128/25", range), true)
+        }
+        let local = single_check("url: 'http://127.0.0.1:8080/'").replace("10.1.2.128/25", "127.0.0.1/32")
+        assert !rejects_config(local, true)
+        assert rejects_config(local, false)
+        assert rejects_config(local.replace("/32", "/8"), true)
+        assert rejects_config(local.replace("127.0.0.1", "127.0.0.2"), true)
+    }
+}
+
+test "targets allow names and query strings but reject embedded credentials" {
+    provide { OpenSSL } {
+        assert !rejects_config(single_check("url: 'https://example.com/?q=1', follow_redirects: true, headers: {}"), false)
+        for authority in [
+            "10.1.2.0129", "10.1.2.129:0", "10.1.2.129:080", "10.1.2.129:",
+            "u@10.1.2.129", "10.1.2.129:80@8.8.8.8", "10.1.2.129/#x",
+        ] {
+            assert rejects_config(single_check("url: 'http://$authority/'"), false)
+        }
+        for check in [
+            "kind: tcp, host: 'bad host', port: 80", "kind: tcp, host: 10.1.2.129, port: 65536",
+            "kind: tcp, host: 10.1.2.129, port: 0", "kind: tcp, host: 10.1.2.129, port: 080",
+            "kind: tcp, host: 10.1.2.129, port: 80, body_contains: ok", "kind: push",
+        ] {
+            assert rejects_config(single_check(check), false)
+        }
+    }
+}
+
+test "invalid policies, unsupported behavior and unknown fields fail closed" {
+    provide { OpenSSL } {
+        let web = "url: 'http://10.1.2.129/'"
+        for extra in [
+            "interval_seconds: 4", "timeout_seconds: 0", "stale_after_seconds: 29", "failure_threshold: 101",
+            "recovery_threshold: -1", "expected_status: 99", "expected_status: 600", "body_contains: ''",
+            "enabled: perhaps", "follow_redirects: maybe", "headers: []", "token: secret", "port: 80",
+            "typo: true", "enabled: true, enabled: false",
+        ] {
+            assert rejects_config(single_check("$web, $extra"), false)
+        }
+        let source = single_check(web)
+        for extra in ["defaults: {timeout_seconds: 31}", "defaults: {typo: true}", "unknown: false"] {
+            assert rejects_config("$extra\n$source", false)
+        }
+        for extra in ["depends_on: [lab/api]", "depends_on: [lab/missing]", "maintenance: [{}]", "icon: 'bad icon'", "typo: false"] {
+            assert rejects_config(source.replace("checks:", "$extra, checks:"), false)
+        }
+        assert rejects_config(source.replace("allowed_cidrs:", "max_response_bytes: 67108865, allowed_cidrs:"), false)
+        assert rejects_config(source.replace("services:", "host_service: absent, services:"), false)
+        assert !rejects_config(source.replace("services:", "host_service: api, services:"), false)
+        assert rejects_config(source.replace("ready:", "_index:"), false)
+        assert rejects_config(source.replace("ready:", "Ready: {$web}, ready:"), false)
+    }
+}

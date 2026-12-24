@@ -1,0 +1,180 @@
+namespace dashboard
+
+@derive(std.Json) priv struct Choice { id: str, name: str }
+@derive(std.Json) priv struct EditMachine { name: str, site: str, description: str }
+@derive(std.Json) priv struct EditWindow { start: str, end: str, repeat_weekly: bool }
+@derive(std.Json) priv struct EditService {
+    name: str, description: str, notifications: bool, paused: bool, icon: str,
+    depends_on: Vec<str>, maintenance: Vec<EditWindow>,
+}
+@derive(std.Json) priv struct EditSource { path: str, file: str }
+@derive(std.Json) priv struct Draft {
+    isNew: bool, machineMode: str, machineId: str, newMachine: EditMachine, serviceId: str,
+    service: EditService, checks: Vec<EditCheck>, defaults: Policy, machines: Vec<Choice>,
+    dependencies: Vec<str>, sources: Vec<EditSource>, errors: Map<str,str>, yaml: str,
+    revision: str, original: str, dirty: bool, testing: bool, saving: bool,
+    query: str, iconName: str, iconCount: i64, suggestions: Vec<Choice>, matches: Vec<Choice>,
+    upload: str, uploading: bool, uploadError: str, copied: bool, saveError: str,
+    conflict: str, latest: str, canRetry: bool,
+}
+@derive(std.Json) priv struct Editor {
+    error: str = "", missing: bool = false, readonly: bool = false, reason: str = "", draft: Option<Draft> = .None,
+}
+
+priv fn edit_field(key: str, label: str, value: str, placeholder: str, hint: str, attrs: str, error: str) -> str {
+    let invalid = if error == "" { "" } else { " invalid" }
+    let id = esc(key)
+    let aria = if error == "" { "" } else { "aria-invalid='true' aria-describedby='$id-error'" }
+    let html = "<div class='field$invalid'><label for='$id'>${esc(label)}</label><input id='$id' name='$id' value='${esc(value)}' placeholder='${esc(placeholder)}' autocomplete='off' spellcheck='false' $attrs $aria>"
+    if hint != "" { html.push("<p class='hint'>${esc(hint)}</p>") }
+    if error != "" { html.push("<p class='field-error' id='$id-error'>${esc(error)}</p>") }
+    html.push("</div>")
+    move html
+}
+
+priv fn edit_toggle(key: str, label: str, checked: bool, hint: str) -> str {
+    let selected = if checked { "checked" } else { "" }
+    let help = if hint == "" { "" } else { "<p class='hint'>${esc(hint)}</p>" }
+    let id = esc(key)
+    "<div class='toggle'><input type='checkbox' id='$id' name='$id' $selected><label for='$id'>${esc(label)}</label>$help</div>"
+}
+
+priv fn machine_fields(d: Draft, name: str) -> str {
+    let html = "<fieldset class='card'><legend>Machine</legend>"
+    if !d.isNew {
+        html.push("<p>Runs on <strong>${esc(name)}</strong> <code>${esc(d.machineId)}</code></p>")
+    } else {
+        html.push("<div class='segmented' role='radiogroup' aria-label='Machine'>")
+        for mode in ["existing", "new"] {
+            let checked = if d.machineMode == mode { "checked" } else { "" }
+            let disabled = if mode == "existing" && d.machines.is_empty() { "disabled" } else { "" }
+            let label = if mode == "existing" { "Existing machine" } else { "New machine" }
+            html.push("<label class='radio'><input type='radio' name='machineMode' value='$mode' $checked $disabled>$label</label>")
+        }
+        html.push("</div>")
+        let error = d.errors.get("machineId") ?? ""
+        if d.machineMode == "existing" {
+            html.push("<div class='field'><label for='machine-select'>Machine</label><select id='machine-select' name='machineId'>")
+            for m in d.machines {
+                let selected = if d.machineId == m.id { "selected" } else { "" }
+                html.push("<option value='${esc(m.id)}' $selected>${esc(m.name)} (${esc(m.id)})</option>")
+            }
+            html.push("</select></div>")
+            if error != "" { html.push("<p class='field-error'>${esc(error)}</p>") }
+        } else {
+            html.push("<div class='grid2'>")
+            html.push(edit_field("machineId", "Machine ID", d.machineId, "jelly", "", "", error))
+            html.push(edit_field("newMachine.name", "Machine name", d.newMachine.name, "Jelly", "", "", d.errors.get("machineName") ?? ""))
+            html.push(edit_field("newMachine.site", "Site", d.newMachine.site, "Home", "", "", ""))
+            html.push(edit_field("newMachine.description", "Description", d.newMachine.description, "Media & automation", "", "", ""))
+            html.push("</div>")
+        }
+    }
+    html.push("</fieldset>")
+    move html
+}
+
+priv fn icon_options(items: Vec<Choice>, current: str) -> str {
+    let html = "<div class='icon-options' role='group' aria-label='Matching icons'>"
+    if items.is_empty() { html.push("<p class='note'>No matching local icons.</p>") }
+    for item in items {
+        html.push("<button type='button' class='icon-choice' data-edit='icon' data-id='${esc(item.id)}' aria-pressed='${item.id == current}'>${local_icon(item.id, 28)}<span>${esc(item.name)}</span></button>")
+    }
+    html.push("</div>")
+    move html
+}
+
+priv fn service_fields(d: Draft) -> str {
+    let s = d.service
+    let html = "<fieldset class='card'><legend>Service</legend><div class='grid2'>"
+    html.push(edit_field("service.name", "Name", s.name, "Jellyfin", "", "", d.errors.get("name") ?? ""))
+    let hint = if d.isNew { "Letters, digits, - and _." } else { "IDs are fixed so history and links keep working." }
+    html.push(edit_field("serviceId", "Service ID", d.serviceId, "jellyfin", hint, if d.isNew { "" } else { "disabled" }, d.errors.get("serviceId") ?? ""))
+    html.push("</div><div class='field'><label for='description'>Description</label><textarea id='description' name='service.description' rows='2'>${esc(s.description)}</textarea></div>")
+    html.push("<fieldset class='icon-picker'><legend>Icon</legend><div class='icon-current'>${local_icon(s.icon, 44)}<div><strong>${esc(d.iconName)}</strong><small class='muted'><code>${esc(s.icon)}</code></small></div></div>")
+    html.push("<div data-key='suggestions'>")
+    if !d.suggestions.is_empty() { html.push("<p class='hint'>Suggested from the local catalog</p>${icon_options(d.suggestions, s.icon)}") }
+    html.push("</div>")
+    html.push(edit_field("query", "Search the catalog (${d.iconCount} local icons)", d.query, "e.g. jellyfin, proxmox, grafana", "", "type='search'", ""))
+    if d.query.trim() != "" { html.push(icon_options(d.matches, s.icon)) }
+    let disabled = if d.uploading { "disabled" } else { "" }
+    html.push("<div class='field' data-key='upload'><label for='upload'>Upload your own</label><input type='file' id='upload' accept='image/png,image/jpeg,image/webp' $disabled><p class='hint'>PNG, JPEG or WebP, up to 2 MiB and 2048×2048. Stored locally as a PNG of at most 256 px. SVG files are not accepted.</p></div>")
+    if d.uploadError != "" { html.push("<div role='alert' class='notice bad'>${esc(d.uploadError)}</div>") }
+    if d.upload != "" { html.push("<p role='status' class='note'>${esc(d.upload)}</p>") }
+    html.push("</fieldset></fieldset>")
+    move html
+}
+
+priv fn notification_fields(d: Draft) -> str {
+    let html = "<fieldset class='card'><legend>Notifications</legend>"
+    html.push(edit_toggle("service.notifications", "Send notifications for this service", d.service.notifications, "Incidents are still recorded when notifications are off."))
+    html.push("<fieldset class='subgroup'><legend>Depends on</legend><p class='hint'>When a dependency is confirmed Down, notifications are grouped with it. Checks keep running.</p><div class='checklist'>")
+    if d.errors.lookup("depends_on") is .Some(error) { html.push("<p class='field-error'>${esc(error)}</p>") }
+    if d.dependencies.is_empty() { html.push("<p class='note'>No other services yet.</p>") }
+    for id in d.dependencies { html.push(edit_toggle("dependency.$id", id, d.service.depends_on.contains(id), "")) }
+    html.push("</div></fieldset><fieldset class='subgroup'><legend>Maintenance windows</legend><p class='hint'>Notifications are suppressed during a window; checks still run. Times are entered in your local time and stored in UTC.</p>")
+    for i in 0..d.service.maintenance.len() {
+        let w = d.service.maintenance[i]
+        let path = "service.maintenance.$i"
+        html.push("<div class='window-row'>")
+        html.push(edit_field("$path.start", "Start", w.start, "", "", "type='datetime-local'", ""))
+        html.push(edit_field("$path.end", "End", w.end, "", "", "type='datetime-local'", d.errors.get("maint:$i") ?? ""))
+        html.push(edit_toggle("$path.repeat_weekly", "Repeat weekly", w.repeat_weekly, ""))
+        html.push("<button type='button' class='btn small' data-edit='remove-window' data-index='$i'>Remove window</button></div>")
+    }
+    html.push("<button type='button' class='btn small' data-edit='add-window'>Add maintenance window</button></fieldset></fieldset>")
+    move html
+}
+
+priv fn export_fields(d: Draft) -> str {
+    let html = "<section class='card'><h2>Source &amp; export</h2><ul class='plain-list mono'>"
+    for source in d.sources { html.push("<li>${esc(source.file)} <small class='muted'>(${esc(source.path)})</small></li>") }
+    html.push("</ul>")
+    if d.sources.is_empty() { html.push("<p class='note'>New service: the server writes it to a new or owning file in the configuration root.</p>") }
+    if d.sources.len() > 1 { html.push("<p class='hint'>This service is split across files. Saving edits those files in place; the server refuses if it cannot do so safely.</p>") }
+    let copy = if d.copied { "Copied" } else { "Copy YAML" }
+    html.push("<details class='samples'><summary>YAML export (read-only)</summary><p class='hint'>The current draft includes secret references only. Exporting writes nothing.</p><pre class='block' aria-label='YAML export'>${esc(d.yaml)}</pre><div class='actions'><button type='button' class='btn small' data-edit='copy'>$copy</button><button type='button' class='btn small' data-edit='download'>Download .yaml</button></div></details></section>")
+    move html
+}
+
+priv fn editor_page(e: Editor, v: View) -> str {
+    if e.error != "" { return "<div class='notice bad' role='alert'>Could not load configuration: ${esc(e.error)} <button class='btn' data-edit='retry'>Try again</button></div>" }
+    if e.missing { return "<h1>Service not found</h1><a href='#/'>Back to overview</a>" }
+    if e.readonly { return "<div class='notice neutral'><h1>Configuration is read-only</h1><p>${esc(e.reason)} Edit the YAML files instead.</p><a href='#/'>Back to overview</a> · <a href='#/settings'>Configuration details</a></div>" }
+    let d = e.draft ?? return "<p role='status'>Loading configuration…</p>"
+    let machine = d.machineId.clone()
+    for m in d.machines { if m.id == d.machineId { machine = m.name.clone() } }
+    let id = "${esc(d.machineId)}/${esc(d.serviceId)}"
+    let html = "<div class='editor'><nav class='crumbs' aria-label='Breadcrumb'><ol><li><a href='#/'>Overview</a></li>"
+    let title = if d.isNew { "Add service" } else { "Edit ${esc(d.original)}" }
+    if d.isNew { html.push("<li><span aria-current='page'>Add service</span></li>") } else {
+        html.push("<li><a href='#/machines/${esc(d.machineId)}'>${esc(machine)}</a></li><li><a href='#/services/$id'>${esc(d.original)}</a></li><li><span aria-current='page'>Edit</span></li>")
+    }
+    let sub = if d.isNew { "Nothing is monitored until you save." } else { "<code>$id</code> · editing revision <code>${esc(d.revision)}</code>. Nothing changes until you save." }
+    html.push("</ol></nav><div class='heading'><div class='heading-main'><div><h1 tabindex='-1'>$title</h1><p class='sub'>$sub</p></div></div></div><div class='banners'>")
+    if d.conflict != "" {
+        html.push("<div role='alert' class='notice warn'><p class='notice-title'>Save rejected: configuration changed</p><p>${esc(d.conflict)} Your edits are still here.</p>")
+        if d.latest != "" { html.push("<details class='samples'><summary>Latest saved version of this service</summary><pre class='block'>${esc(d.latest)}</pre></details>") }
+        if d.canRetry { html.push("<div class='actions'><button class='btn primary' data-edit='rebase'>Keep my edits on the latest revision</button><button class='btn' data-edit='discard'>Discard my edits and reload</button></div>") }
+        else { html.push("<button class='btn' data-edit='compare'>Retry comparison</button>") }
+        html.push("</div>")
+    } else if !v.config_revision.starts_with(d.revision) && !d.saving { html.push("<div class='notice warn'>Configuration changed since you opened this editor. Your edits stay here if saving conflicts.</div>") }
+    html.push("</div><form novalidate>${machine_fields(d, machine)}${service_fields(d)}")
+    let disabled = if d.testing || d.checks.is_empty() { "disabled" } else { "" }
+    html.push("<section class='card'><div class='sectionline'><h2>Checks</h2><button type='button' class='btn' data-edit='test-all' $disabled>Test all checks</button></div><p class='hint'>Draft tests run once from the Vesper server under the saved network policy. They never open incidents or send notifications, and a failed test does not block saving.</p>")
+    for i in 0..d.checks.len() {
+        html.push(check_editor(d.checks[i], i, d.defaults, d.errors, "/api/heartbeat/$id/${esc(d.checks[i].id)}"))
+    }
+    if d.checks.is_empty() { html.push("<p class='note'>No checks: this service will always be Unknown.</p>") }
+    html.push("<div class='actions'>")
+    for kind in ["HTTP", "TCP", "push"] { html.push("<button type='button' class='btn small' data-edit='add-check' data-kind='${std.text.ascii_lower_str(kind)}'>Add $kind check</button>") }
+    html.push("</div></section>${notification_fields(d)}${export_fields(d)}<div class='savebar' role='region' aria-label='Save'><div class='savebar-status' aria-live='polite'>")
+    if d.saving { html.push("Saving…") } else if d.errors.len() > 0 { html.push(incident_tag("bad", "Fix ${plural(d.errors.len().to_i64(), "field")} before saving")) }
+    else if d.dirty { html.push(incident_tag("warn", "Unsaved changes")) } else { html.push("<span class='muted'>No unsaved changes</span>") }
+    if d.saveError != "" { html.push("<span class='field-error' role='alert'>Save failed: ${esc(d.saveError)}</span>") }
+    let save = if d.service.paused { "Save &amp; resume monitoring" } else { "Save &amp; monitor" }
+    let block = if d.saving || d.uploading || !v.live || d.conflict != "" { "disabled" } else { "" }
+    let back = if d.isNew { "#/" } else { "#/services/$id" }
+    html.push("</div><div class='actions'><button type='submit' class='btn primary' $block>$save</button><button type='button' class='btn' data-edit='pause' $block>Save paused</button><a class='btn' href='$back'>Cancel</a></div></div></form></div>")
+    move html
+}

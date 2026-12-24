@@ -1,0 +1,141 @@
+namespace native
+
+priv fn discovery_usage() -> str {
+    r#"vesper discover [--dry-run]
+  Reads vesper.* labels from Docker once and brings the generated service
+  files under VESPER_CONFIG_DIR in step with them; exits nonzero if anything
+  failed. Settings labels on Vesper's own container, such as
+  vesper.network.allowed_cidrs, are written to _labels.yaml, below every
+  other file. See docs/discovery.md.
+  --dry-run  show what would change with the file contents; write nothing
+Environment:
+  VESPER_DISCOVER_DOCKER        machine=endpoint[,machine=endpoint...], endpoints
+                                unix:///path or tcp://host:port; unset means
+                                discovery is off
+  VESPER_DISCOVER_INTERVAL      seconds between scans, 5 to 3600 (30)
+  VESPER_DISCOVER_REMOVE_AFTER  seconds a service may go undeclared before its
+                                file is removed, or `never` (3600)
+  VESPER_DISCOVER_ALLOWED_SECRETS  JSON map of machine IDs to secret references;
+                                   empty by default (see docs/discovery.md)
+  VESPER_CONFIG_DIR             configuration root (./config)
+"#
+}
+
+priv fn discovery_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    1
+}
+
+priv fn discovery_env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.text.trim(std.os.env(key) ?? "")
+    if value.is_empty() { fallback.clone() } else { move value }
+}
+
+priv fn discovery_grants(raw: str, mut sources: Vec<DockerSource>) fails { InvalidConfig, std.json.Bad } {
+    let grants = std.json.decode<Map<str, Vec<Map<str, str>>>>(raw)?
+    for machine in grants.keys() {
+        let found = false
+        for i in 0..sources.len() {
+            if machine != sources[i].machine { continue }
+            found = true
+            let refs = grants.get(machine) ?? fail InvalidConfig {}
+            for reference in refs {
+                if reference.len() != 1 { fail InvalidConfig {} }
+                let kind = if reference.contains("file") { "file" } else { "env" }
+                let name = reference.get(kind) ?? fail InvalidConfig {}
+                if !valid_secret_name(name, kind == "file") { fail InvalidConfig {} }
+                let _ = sources[i].grants.insert("$kind:$name")
+            }
+        }
+        if !found { fail InvalidConfig {} }
+    }
+}
+
+priv fn discovery_once(sources: Vec<DockerSource>, root: str, grace: i64, dry: bool) -> u8
+    needs { OpenSSL, std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { std.sys.IoError, InvalidConfig, std.Malformed }
+{
+    let own = docker_identity(std.sys.Fs.read_text("/proc/self/mountinfo") ?? "", std.os.env("HOSTNAME") ?? "")
+    let report = DiscoveryReport {}
+    let scans: Vec<Option<Declarations>> = []
+    for source in sources {
+        if docker_read(source.endpoint) is .Some(containers) {
+            scans.push(.Some(docker_labels(containers, source.machine, own, mut report)))
+        } else { scans.push(.None) }
+    }
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.lock(fd, if dry { .Shared } else { .Exclusive })?
+    let snap = DiscoverySnapshot {}
+    discovery_snapshot(fd, "", 0, mut snap)?
+    discovery_validate(snap.files)?
+    let changes: Vec<DiscoveryChange> = []
+    for scan in scans {
+        if scan is .Some(found) && found.labels.lookup("") is .Some(labels) {
+            if !found.broken.contains("") { discovery_settings(snap, labels, mut changes, mut report)? }
+            break
+        }
+    }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    for i in 0..sources.len() { discovery_plan(snap, sources[i], scans[i], now, grace, mut changes, mut report)? }
+    let accepted = discovery_accept(snap, changes, mut report)?
+    if !dry {
+        for i in accepted {
+            let c = changes[i]
+            discovery_publish(fd, c.path, snap.files.lookup(c.path), c.body)?
+        }
+    }
+    let prefix = if dry { "would: " } else { "" }
+    for i in accepted { std.sys.Stdio.write_out("$prefix${changes[i].note}\n")? }
+    if dry {
+        for i in accepted {
+            let c = changes[i]
+            if !c.body.is_empty() { std.sys.Stdio.write_out("--- ${c.path}\n${c.body}\n")? }
+        }
+    }
+    for warning in report.warnings { std.sys.Stdio.write_out("warning: $warning\n")? }
+    for error in report.errors { std.sys.Stdio.eprintln("error: $error") }
+    if !report.errors.is_empty() { return discovery_error("discovery finished with ${report.errors.len()} error(s)") }
+    // Only report a transient outage after every local revocation was applied.
+    for warning in report.unavailable { std.sys.Stdio.eprintln("warning: $warning") }
+    if !report.unavailable.is_empty() { return 2 }
+    if accepted.is_empty() { std.sys.Stdio.write_out("discovered services are up to date\n")? }
+    0
+}
+
+priv fn discovery_command(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let dry = false
+    for i in 1..args.len() {
+        match args[i] {
+            "--dry-run" => { dry = true }
+            "-h" | "--help" => { std.sys.Stdio.write_out(discovery_usage()) ?? return 1; return 0 }
+            _ => return discovery_error("unknown argument `${args[i]}`\n${discovery_usage()}")
+        }
+    }
+    let docker = discovery_env("VESPER_DISCOVER_DOCKER", "")
+    if docker.is_empty() { return discovery_error("set VESPER_DISCOVER_DOCKER to machine=endpoint pairs, such as docker1=unix:///var/run/docker.sock") }
+    let sources: Vec<DockerSource> = []
+    let names = Set.new<str>()
+    for entry in docker.split(",") {
+        if entry.trim().is_empty() { continue }
+        let pair = std.text.split_once(entry, "=") ?? return discovery_error("VESPER_DISCOVER_DOCKER entries are machine=endpoint")
+        let machine = pair.before.trim()
+        let endpoint = pair.after.trim()
+        if !split_key(machine, false, 1) { return discovery_error("VESPER_DISCOVER_DOCKER: invalid machine ID") }
+        if !names.insert(machine.clone()) { return discovery_error("VESPER_DISCOVER_DOCKER: machine $machine is listed twice; use one Docker endpoint per machine") }
+        if !docker_endpoint(endpoint) { return discovery_error("VESPER_DISCOVER_DOCKER: machine $machine: use unix:///path or tcp://host:port") }
+        sources.push(DockerSource { machine, endpoint, grants: Set.new<str>() })
+    }
+    if sources.is_empty() { return discovery_error("VESPER_DISCOVER_DOCKER lists no machine=endpoint pairs") }
+    discovery_grants(discovery_env("VESPER_DISCOVER_ALLOWED_SECRETS", "{}"), mut sources) ?? {
+        return discovery_error("VESPER_DISCOVER_ALLOWED_SECRETS must be a JSON map of machine IDs to lists of {file: name} or {env: NAME} references")
+    }
+    let interval = std.num.parse_u64(discovery_env("VESPER_DISCOVER_INTERVAL", "30")) ?? 0u64
+    if interval < 5 || interval > 3600 { return discovery_error("VESPER_DISCOVER_INTERVAL must be 5 to 3600 seconds") }
+    let removal = discovery_env("VESPER_DISCOVER_REMOVE_AFTER", "3600")
+    let seconds = std.num.parse_u64(removal) ?? 31536001u64
+    if removal != "never" && seconds > 31536000 { return discovery_error("VESPER_DISCOVER_REMOVE_AFTER must be a number of seconds or `never`") }
+    let grace = if removal == "never" { -1i64 } else { seconds.to_i64() }
+    discovery_once(sources, discovery_env("VESPER_CONFIG_DIR", "./config"), grace, dry) ?? {
+        discovery_error("could not reconcile configuration: check directory, valid YAML, file sizes and permissions")
+    }
+}

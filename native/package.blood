@@ -1,0 +1,23 @@
+Package {
+    name: "native"
+    version: "0.1.0"
+    entry: "native.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["getpeername", "vesper_icon_thumbnail", "vesper_ssl_*", "vesper_resolve"]
+        linux: Link {
+            c_sources: ["icons_image.c", "openssl.c", "resolver.c"]
+            libs: ["jpeg", "webp", "png", "ssl", "crypto"]
+        }
+    } }
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,92 @@
+namespace native
+
+test "editor preserves comments, sibling services and inherited settings in a file" {
+    provide { OpenSSL, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("editor")?
+        defer { tmp.close_quiet() }
+        let path = "${tmp.path()}/fleet.yaml"
+        let source = "network: {allowed_cidrs: [10.0.0.0/8]}\nmachines:\n  lab:\n    name: Lab # keep\n    services:\n      web:\n        checks: {ok: {url: 'http://10.0.0.1/'}}\n      db: {checks: {port: {kind: tcp, host: 10.0.0.2, port: 80}}}\n"
+        std.sys.write_text(path, source)?
+        let get = editor_get(source, path, "v", true)?
+        let json = std.json.Cursor.new(std.bytes.of_str(get))
+        assert json.field("defaults")?.field("timeout_seconds")?.as_u64()? == 5
+        assert json.field("sources")?.field("machines/lab/services/web/checks/ok")?.as_str()? == "fleet.yaml"
+        assert get.contains("\"interval_seconds\": null")
+        let edit = editor_plan(source, false, "lab", "", "{\"revision\":\"v\",\"machine\":{\"name\":\"New\",\"services\":{}}}", "v")?
+        let version = editor_save(path, source, false, edit)?
+        let updated = std.sys.Fs.read_text(path)?
+        assert updated == source.replace("Lab #", "\"New\" #")
+        assert version == revision(updated)
+        let stale: Option<str> = try editor_save(path, source, false, edit)
+        assert stale.is_none() && std.sys.Fs.read_text(path)? == updated
+        let service = editor_plan(updated, false, "lab", "web", "{\"revision\":\"v\",\"service\":{\"paused\":true,\"checks\":{\"ok\":{\"url\":\"http://10.0.0.3/\"}}}}", "v")?
+        let _ = editor_save(path, updated, false, service)?
+        let checks = config(load_source(path)?, false)?
+        assert checks[0].paused && checks[0].url == "http://10.0.0.3/" && checks[1].port == 80
+    }
+}
+
+test "editor changes service metadata and a split check without losing its comment" {
+    provide { OpenSSL, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("editor")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "$root/machines/lab/services/web"
+        std.sys.Fs.make_dir_all("$dir/checks")?
+        std.sys.write_text("$root/network.yaml", "allowed_cidrs: [10.0.0.0/8]\n")?
+        let original = "url: 'http://10.0.0.1/' # keep\n"
+        let file = "$dir/checks/ok.yaml"
+        std.sys.write_text(file, original)?
+        let source = load_source(root)?
+        let get = editor_get(source, root, "v", true)?
+        assert get.contains("machines/lab/services/web/checks/ok.yaml")
+        let body = "{\"revision\":\"v\",\"service\":{\"name\":\"Web\",\"checks\":{\"ok\":{\"url\":\"http://10.0.0.2/\"}}}}"
+        let single = editor_plan(source, false, "lab", "web", body.replace("10.0.0.2", "10.0.0.1"), "v")?
+        let version = editor_save(root, source, false, single)?
+        assert std.sys.Fs.read_text(file)? == original && version == revision(load_source(root)?)
+        let updated = load_source(root)?
+        let nested = editor_plan(updated, false, "lab", "web", body.replace("Web", "Ready"), "v")?
+        let _ = editor_save(root, updated, false, nested)?
+        assert std.sys.Fs.read_text(file)? == "url: \"http://10.0.0.2/\" # keep\n"
+        assert config(load_source(root)?, false)?[0].service == "Ready"
+    }
+}
+
+test "editor rejects invalid, stale, out-of-policy and destructive requests" {
+    provide { OpenSSL } {
+        let source = single_check("url: 'http://10.1.2.129/'")
+        for body in ["{\"revision\":\"old\",\"machine\":{}}", "{\"revision\":\"v\",\"machine\":{\"services\":{\"new\":{}}}}", "{\"revision\":\"v\",\"machine\":{\"foo\":1}}", "{\"revision\":\"v\",\"machine\":{\"name\":2}}"] {
+            let result: Option<Vec<EditorChange>> = try editor_plan(source, false, "lab", "", body, "v")
+            assert result.is_none()
+        }
+        let bad: Option<Vec<EditorChange>> = try editor_plan(source, false, "lab", "api", "{\"revision\":\"v\",\"service\":{\"checks\":{\"ready\":{\"url\":\"http://127.0.0.1/\"}}}}", "v")
+        assert bad.is_none()
+        let unsafe: Option<str> = try editor_patch("name: old # hand written\nsite: foo\n", "name", "")
+        assert unsafe.is_none()
+    }
+}
+
+test "editor wire requests enforce writable and revision and create a service in flow YAML" {
+    provide { OpenSSL, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("editor")?
+        defer { tmp.close_quiet() }
+        let filename = "${tmp.path()}/fleet.yaml"
+        let source = single_check("kind: push, token: {env: PUSH_KEY}")
+        std.sys.write_text(filename, source)?
+        let services = group(config(source, false)?)
+        let version = revision(source)
+        let api = Api { app: dashboard(services), host: "test", services, filename, source, local: false, started: "", revision: version.clone(), csrf: "", writable: false }
+        let path = "/api/services/lab/db"
+        let body = "{\"revision\":\"$version\",\"service\":{\"checks\":{\"ping\":{\"kind\":\"push\",\"token\":{\"env\":\"OTHER_KEY\"}}}}}"
+        let request = "PUT $path HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let rx = std.bytes.of_str(request)
+        let scan = 0u64
+        let .Whole { req } = http.next_request(rx, mut scan, 65536) else { fail InvalidConfig {} }
+        assert edit_route(api, path, req, rx).status == 403
+        api.writable = true
+        assert edit_route(api, path, req, rx).status == 200
+        assert edit_route(api, path, req, rx).status == 409
+        let current = load_source(api.filename)?
+        assert current.contains("token: {env: PUSH_KEY}") && config(current, false)?.len() == 2
+    }
+}

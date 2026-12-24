@@ -1,0 +1,65 @@
+namespace native
+
+// Blood 0.0.19's single-hop ClientFetch dials only IPv4, even though its HTTP
+// and TLS parsers support IPv6. Give it one opaque 0/8 slot per approved peer.
+// Only this hop can interpret the slots; none are passed to the OS or used for
+// Host, SNI or certificate verification. Preserve the resolver's fallback order.
+priv fn pinned_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, extra: str) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OpenSSL }
+{
+    if ips.is_empty() || ips.len() > 16 { return .None }
+    if url.scheme is .Https { return secure_http(request, url, ips, extra) }
+    let slots: Vec<str> = []
+    let pins: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)> = []
+    for i in 0..ips.len() {
+        let peer = probe_socket(ips[i], url.port) ?? return .None
+        let slot = std.sys.Ipv4Addr.from_bits((i + 1).to_u32())
+        slots.push(slot.text())
+        pins.push((std.sys.SocketAddr.v4(slot, url.port), peer))
+    }
+    provide { ProbeNet(pins), ProbeLookup(url.host, slots),
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } { try http.Client.execute(request) }
+}
+
+priv fn probe_socket(ip: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if ip.contains(":") { return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse(ip) ?? return .None, port)) }
+    .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(ip) ?? return .None, port))
+}
+
+// Provide only the stream operations the single-hop transport uses. Reject
+// unexpected dial paths rather than accidentally passing a slot through.
+priv layer ProbeNet(pins: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)>): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        for (slot, peer) in pins {
+            if slot == addr { return std.sys.Net.connect(peer, timeout)? }
+        }
+        fail std.sys.io_of(std.os.EACCES, "")
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, offset)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> { .None }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn accept(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn accept_nonblocking(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+}

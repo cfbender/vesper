@@ -1,0 +1,231 @@
+namespace dashboard
+
+// The browser returns the request with its response. Page-scoped requests
+// expire on navigation; snapshot and per-check requests have independent IDs.
+@derive(std.Json) priv struct Request {
+    kind: str = "", path: str = "", post: bool = false, body: str = "",
+    version: u64 = 0, id: str = "", sample: i64 = 0, success: str = "",
+}
+@derive(std.Json) priv struct Input {
+    action: str, now: i64, days: Vec<i64>, width: i64 = 640, path: str = "", confirmed: bool = false,
+    editor: Option<Editor> = .None, request: Request = Request {}, error: str = "", message: str = "",
+    check: str = "", range: str = "", filter: str = "", service: str = "", id: str = "", value: str = "",
+    channel: str = "", seconds: i64 = 3600,
+}
+@derive(std.Json) priv struct Frame {
+    html: str = "", requests: Vec<Request> = [], navigate: bool = false, edit: str = "",
+    hash: str = "", restore: str = "", prompt: str = "", submit: bool = false,
+}
+@derive(std.Json) priv struct ChartState {
+    range: i64 = 0, data: Option<Stats> = .None, sample: i64 = 0, pending: u64 = 0,
+    requested: i64 = 0, error: bool = false,
+}
+@derive(std.Json) priv struct Dashboard {
+    route: str = "", visit: u64 = 0, flash: str = "", live: bool = false, busy: bool = false,
+    snapshot: Option<View> = .None, lastSuccess: i64 = 0, sequence: u64 = 0, polling: u64 = 0,
+    charts: Map<str,ChartState> = Map.new<str,ChartState>(), prefs: Preferences = Preferences {},
+}
+
+priv fn editor_route(path: str) -> bool {
+    if path == "/services/new" || path.starts_with("/services/new?") { return true }
+    let p = path.split("/")
+    p.len() == 5 && p[0] == "" && p[1] == "services" && valid_token(p[2], "-_") && valid_token(p[3], "-_") && p[4] == "edit"
+}
+
+priv fn poll(mut d: Dashboard, mut f: Frame) {
+    d.sequence += 1
+    d.polling = d.sequence
+    f.requests.push(Request { kind: "snapshot", path: "snapshot", version: d.polling })
+}
+
+priv fn navigate(mut d: Dashboard, a: Input, mut f: Frame) {
+    let path = if a.path == "" { "/" } else { a.path.clone() }
+    if path == d.route { return }
+    if a.editor is .Some(e) {
+        if e.draft is .Some(draft) {
+            if draft.saving { f.restore = d.route.clone(); return }
+            if draft.dirty && !a.confirmed {
+                f.restore = d.route.clone()
+                f.prompt = "You have unsaved changes to this service. Leave and discard them?"
+                return
+            }
+        }
+    }
+    d.visit += 1
+    d.route = path.clone()
+    d.flash = a.message.clone()
+    d.prefs = Preferences {}
+    f.navigate = true
+    if editor_route(path) { f.edit = path.clone() }
+    if path == "/settings" { load_config(mut d, mut f) }
+    if d.visit == 1 || a.action == "saved" { poll(mut d, mut f) }
+    if a.action == "saved" { f.hash = path.clone() }
+}
+
+priv fn refresh_charts(mut d: Dashboard, mut f: Frame) {
+    let v = d.snapshot ?? return
+    let keep = Map.new<str,ChartState>()
+    for m in v.machines {
+        for s in m.services {
+            let active = d.route == "/services/${s.id}"
+            for c in s.checks {
+                if !active && !d.charts.contains(c.id) { continue }
+                let chart = d.charts.get(c.id) ?? ChartState {}
+                let cached = chart.data.is_some() && chart.sample == c.last_checked
+                let pending = chart.pending != 0 && chart.requested == c.last_checked
+                if active && d.live && !cached && !pending {
+                    d.sequence += 1
+                    chart.pending = d.sequence
+                    chart.requested = c.last_checked
+                    f.requests.push(Request { kind: "stats", path: "checks/${c.id}/stats", version: d.sequence, id: c.id.clone(), sample: c.last_checked })
+                }
+                keep.insert(c.id.clone(), move chart)
+            }
+        }
+    }
+    d.charts = move keep
+}
+
+priv fn management(mut d: Dashboard, a: Input, mut f: Frame) {
+    if !d.live || d.busy { return }
+    let r = Request { kind: "management", post: true, version: d.visit }
+    if a.action == "acknowledge" {
+        let id = std.num.parse_u64(a.id) ?? return
+        r.path = "incidents/$id/acknowledge"
+        r.body = "{\"acknowledged\":${a.value == "true"}}"
+        r.success = "Acknowledgement updated"
+    } else {
+        let target = a.service.clone()
+        if target == "" && d.route.starts_with("/services/") { target = d.route[10..d.route.len()].clone() }
+        let parts = target.split("/")
+        if parts.len() != 2 || !valid_token(parts[0], "-_") || !valid_token(parts[1], "-_") { return }
+        if a.action == "recheck" {
+            r.path = "services/$target/recheck"
+            r.success = "Recheck queued"
+        } else {
+            r.path = "services/$target/silence"
+            r.body = "{\"until\":null}"
+            r.success = "Notifications resumed"
+            if a.action == "silence" {
+                let seconds = std.num.clamp(a.seconds, 1i64, 604800i64)
+                let until = std.time.format_rfc3339(std.time.Timestamp { ns: (a.now + seconds * 1000) * 1000000 })
+                r.body = "{\"until\":\"$until\"}"
+                r.success = "Notifications silenced"
+            }
+        }
+    }
+    d.busy = true
+    d.flash = ""
+    f.requests.push(move r)
+}
+
+priv fn received(mut d: Dashboard, a: Input, data: std.json.Cursor, mut f: Frame) {
+    let r = a.request
+    match r.kind {
+        "snapshot" => {
+            if r.version != d.polling || d.polling == 0 { return }
+            d.polling = 0
+            d.live = false
+            if a.error == "" {
+                let next = data.decode<View>() ?? return
+                d.snapshot = .Some(next)
+                d.lastSuccess = a.now
+                d.live = true
+                refresh_charts(mut d, mut f)
+            }
+        }
+        "stats" => {
+            let chart = d.charts.get(r.id) ?? return
+            if chart.pending != r.version { return }
+            chart.pending = 0
+            let stats: Option<Stats> = try data.decode<Stats>()
+            chart.error = stats.is_none() || a.error != ""
+            if !chart.error { chart.data = move stats; chart.sample = r.sample }
+            d.charts.insert(r.id.clone(), move chart)
+        }
+        "management" => {
+            d.busy = false
+            if r.version == d.visit { d.flash = if a.error == "" { r.success.clone() } else { "Action failed: ${a.error}" } }
+            poll(mut d, mut f)
+        }
+        _ => settings_response(mut d, a, data, mut f)
+    }
+}
+
+priv fn dashboard_update(mut d: Dashboard, a: Input, data: std.json.Cursor, mut f: Frame) {
+    match a.action {
+        "navigate" | "saved" => { navigate(mut d, a, mut f); if f.navigate { refresh_charts(mut d, mut f) } }
+        "tick" => { if !d.busy && d.polling == 0 { poll(mut d, mut f) } }
+        "visible" => poll(mut d, mut f)
+        "response" => received(mut d, a, data, mut f)
+        "range" => {
+            let chart = d.charts.get(a.check) ?? return
+            chart.range = std.num.parse_i64(a.range) ?? return
+            d.charts.insert(a.check.clone(), move chart)
+        }
+        "filter" => f.hash = if a.filter == "open" { "/incidents" } else { "/incidents?filter=${a.filter}" }
+        "recheck" | "acknowledge" | "resume" | "silence" => management(mut d, a, mut f)
+        "submit" => f.submit = d.live && editor_route(d.route)
+        _ => { if d.route == "/settings" { settings_input(mut d, a, mut f) } }
+    }
+}
+
+priv fn dashboard_html(d: Dashboard, a: Input, navigated: bool) -> str {
+    if d.snapshot.is_none() && d.polling == 0 { return "<p class='content' role='status'>Cannot reach Vesper. Retrying…</p>" }
+    let v = d.snapshot.clone() ?? return ""
+    v.route = d.route.clone()
+    v.live = d.live
+    v.busy = d.busy
+    v.flash = d.flash.clone()
+    v.now = a.now
+    v.days = a.days.clone()
+    v.width = a.width
+    if d.route == "/settings" { v.settings = .Some(d.prefs.view.clone()) }
+    if editor_route(d.route) { v.editor = if navigated { .Some(Editor {}) } else { a.editor.clone() } }
+    for i in 0..v.machines.len() {
+        for j in 0..v.machines[i].services.len() {
+            if d.route != "/services/${v.machines[i].services[j].id}" { continue }
+            for k in 0..v.machines[i].services[j].checks.len() {
+                let chart = d.charts.get(v.machines[i].services[j].checks[k].id) ?? continue
+                v.machines[i].services[j].checks[k].range = chart.range
+                v.machines[i].services[j].checks[k].stats = chart.data.clone()
+                v.machines[i].services[j].checks[k].error = chart.error
+            }
+        }
+    }
+    page(v)
+}
+
+priv struct Session { state: Dashboard, pending: str = "" }
+
+@export("open_dashboard") pub fn open_dashboard() -> u64 {
+    std.hot.box_new(Session { state: Dashboard {} })
+}
+
+@export("close_dashboard") pub fn close_dashboard(handle: u64) {
+    std.hot.box_drop<Session>(handle)
+}
+
+@export("reduce_dashboard") pub fn reduce_dashboard(handle: u64, input: [u8], mut output: [u8]) -> u32 {
+    let a = std.json.decode_bytes<Input>(input) ?? return 0
+    let session = std.hot.box_take<Session>(handle)
+    // An undersized output slice retries the same call. Never apply the action twice.
+    if session.pending == "" {
+        let f = Frame {}
+        let json = std.json.Cursor.new(input)
+        let expired = session.state.live && a.now - session.state.lastSuccess >= 15000
+        if expired { session.state.live = false }
+        dashboard_update(mut session.state, a, json.field("data") ?? json, mut f)
+        if expired || (a.action != "tick" && a.action != "visible" && a.action != "submit" && f.restore == "") {
+            f.html = dashboard_html(session.state, a, f.navigate)
+        }
+        session.pending = std.json.encode(f)
+    }
+    let length = session.pending.len()
+    if length <= output.len {
+        for i in 0..length { output[i] = session.pending.byte(i) }
+        session.pending = ""
+    }
+    std.hot.box_put(handle, move session)
+    length.to_u32()
+}

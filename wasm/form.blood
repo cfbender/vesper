@@ -1,0 +1,163 @@
+namespace dashboard
+
+@derive(std.Json) priv struct FormContext {
+    revision: str, writable: bool, read_only_reason: Option<str> = .None,
+    machines: Map<str,Vec<str>>, names: Map<str,str>, sources: Map<str,str>, defaults: Policy,
+}
+
+// Stable row keys keep probe results and header errors attached across ID edits.
+@derive(std.Json) priv struct FormState {
+    isNew: bool, machineMode: str, machineId: str, serviceId: str,
+    newMachine: EditMachine = EditMachine { name: "", site: "", description: "" },
+    service: EditService = EditService { name: "", icon: "server", description: "", paused: false, notifications: true, depends_on: [], maintenance: [] },
+    checks: Vec<EditCheck> = [], seq: u64 = 0, iconTouched: bool = false, query: str = "",
+    urls: Map<str,str> = Map.new<str,str>(), initial: str = "", attempted: bool = false,
+    original: str = "", config: FormContext, conflict: str = "", latest: str = "", retry: Option<FormContext> = .None,
+    tested: Map<str,str> = Map.new<str,str>(), title: str = "",
+    saving: bool = false, savePaused: bool = false, saveError: str = "", copied: bool = false,
+    uploading: bool = false, upload: str = "", uploadError: str = "",
+}
+
+@derive(std.Json) priv struct FormAction {
+    edit: str, name: str = "", value: str = "", checked: bool = false, kind: str = "", id: str = "",
+    index: u64 = 0, header: u64 = 0, at: i64 = 0, start: str = "", end: str = "",
+    machine: str = "", service: str = "", revision: str = "", raw: str = "",
+    config: Option<FormContext> = .None, icons: Vec<Choice>, urls: Map<str,str> = Map.new<str,str>(),
+    catalogError: str = "", status: i64 = 0, size: i64 = 0,
+    results: Map<str,EditProbe> = Map.new<str,EditProbe>(), keys: Vec<str> = [], error: str = "",
+}
+
+priv fn next_key(mut d: FormState) -> str {
+    d.seq += 1
+    "k${d.seq}"
+}
+
+priv fn add_check(mut d: FormState, kind: str) {
+    let ids = Set.new<str>()
+    for c in d.checks { let _ = ids.insert(c.id.clone()) }
+    let id = kind.clone()
+    let n: u64 = 2
+    while ids.contains(id) { id = "$kind-$n"; n += 1 }
+    let key = next_key(mut d)
+    let check = EditCheckFields { kind: kind.clone(), name: "", enabled: true, follow_redirects: false,
+        expected_status: .Some(200), expected_interval_seconds: .Some(300), grace_seconds: .Some(60) }
+    d.checks.push(EditCheck { key, id, check, isNew: true, headers: [] })
+}
+
+priv fn first_machine(a: FormContext) -> str {
+    let ids = a.machines.keys()
+    ids.sort()
+    ids.get(0) ?? ""
+}
+
+priv fn open_form(a: FormAction, config: FormContext) -> FormState fails { std.json.Bad } {
+    let fresh = a.service.is_empty()
+    let machine = if fresh && !config.machines.contains(a.machine) { first_machine(config) } else { a.machine.clone() }
+    let d = FormState { isNew: fresh, machineId: machine.clone(), machineMode: if machine == "" { "new" } else { "existing" },
+        serviceId: a.service.clone(), original: a.raw.clone(), config: config.clone(), urls: a.urls.clone(), iconTouched: !fresh }
+    if fresh { add_check(mut d, "http") }
+    else {
+        let raw = std.json.Cursor.new(std.bytes.of_str(a.raw))
+        d.service = raw.decode<EditService>()?
+        d.title = d.service.name.clone()
+        let checks = raw.field("checks")?
+        while checks.next_field()? is .Some(entry) {
+            let key = next_key(mut d)
+            let headers: Vec<EditHeader> = []
+            let fields = entry.value.field("headers")?
+            while fields.next_field()? is .Some(h) {
+                headers.push(EditHeader { key: next_key(mut d), name: h.key_str()?, ref: h.value.decode<EditSecret>()? })
+            }
+            d.checks.push(EditCheck { key, id: entry.key_str()?, check: entry.value.decode<EditCheckFields>()?, isNew: false, headers })
+        }
+    }
+    move d
+}
+
+priv fn secret_input(old: EditSecret, field: str, value: str) -> EditSecret {
+    let file = if field == "source" { value == "file" } else { old.file.is_some() }
+    let text = if field == "value" { value.clone() } else { (old.file ?? old.env ?? "").clone() }
+    if file { EditSecret { file: .Some(text) } } else { EditSecret { env: .Some(text) } }
+}
+
+priv fn number_input(text: str) -> Option<i64> {
+    if text == "" { return .None }
+    for b in text.chars() { if b < '0' || b > '9' { return .Some(-1) } }
+    let n = std.num.parse_i64(text) ?? -1
+    .Some(if n > 9007199254740991 { -1 } else { n })
+}
+
+priv fn check_input(mut c: EditCheck, p: Vec<str>, a: FormAction) {
+    let s = a.value.clone()
+    if p[2] == "id" { c.id = move s; return }
+    if p[2] == "headers" && p.len() >= 5 {
+        let i = std.num.parse_u64(p[3]) ?? return
+        if i >= c.headers.len() { return }
+        if p[4] == "name" { c.headers[i].name = move s }
+        else if p.len() == 6 { c.headers[i].ref = secret_input(c.headers[i].ref, p[5], s) }
+        return
+    }
+    if p.len() < 4 { return }
+    match p[3] {
+        "kind" => c.check.kind = move s
+        "name" => c.check.name = move s
+        "enabled" => c.check.enabled = a.checked
+        "follow_redirects" => c.check.follow_redirects = a.checked
+        "url" => c.check.url = if s == "" { .None } else { .Some(s) }
+        "host" => c.check.host = if s == "" { .None } else { .Some(s) }
+        "body_contains" => c.check.body_contains = if s == "" { .None } else { .Some(s) }
+        "token" => { if p.len() == 5 { c.check.token = .Some(secret_input(c.check.token ?? EditSecret {}, p[4], s)) } }
+        "port" => c.check.port = number_input(s)
+        "expected_status" => c.check.expected_status = number_input(s)
+        "expected_interval_seconds" => c.check.expected_interval_seconds = number_input(s)
+        "grace_seconds" => c.check.grace_seconds = number_input(s)
+        "interval_seconds" => c.check.interval_seconds = number_input(s)
+        "timeout_seconds" => c.check.timeout_seconds = number_input(s)
+        "failure_threshold" => c.check.failure_threshold = number_input(s)
+        "recovery_threshold" => c.check.recovery_threshold = number_input(s)
+        "stale_after_seconds" => c.check.stale_after_seconds = number_input(s)
+        _ => {}
+    }
+}
+
+priv fn form_input(mut d: FormState, a: FormAction) {
+    let s = a.value.clone()
+    let p = a.name.split(".")
+    if p[0] == "checks" && p.len() >= 3 {
+        let i = std.num.parse_u64(p[1]) ?? return
+        if i < d.checks.len() { check_input(mut d.checks[i], p, a) }
+        if p.len() == 4 && p[3] == "url" {
+            let urls = Map.new<str,str>()
+            for c in d.checks {
+                if c.check.url is .Some(u) { urls.insert(u.clone(), a.urls.get(u) ?? d.urls.get(u) ?? "invalid") }
+            }
+            d.urls = move urls
+        }
+    } else if p[0] == "dependency" && p.len() == 2 {
+        let ids: Vec<str> = []
+        for id in d.service.depends_on { if id != p[1] { ids.push(id.clone()) } }
+        if a.checked { ids.push(p[1].clone()) }
+        ids.sort()
+        d.service.depends_on = move ids
+    } else if p.len() == 4 && p[1] == "maintenance" {
+        let i = std.num.parse_u64(p[2]) ?? return
+        if i >= d.service.maintenance.len() { return }
+        if p[3] == "start" { d.service.maintenance[i].start = move s }
+        else if p[3] == "end" { d.service.maintenance[i].end = move s }
+        else { d.service.maintenance[i].repeat_weekly = a.checked }
+    } else {
+        match a.name {
+            "query" => d.query = move s
+            "machineMode" => { d.machineId = if s == "new" { "" } else { first_machine(d.config) }; d.machineMode = move s }
+            "machineId" => d.machineId = move s
+            "newMachine.name" => d.newMachine.name = move s
+            "newMachine.site" => d.newMachine.site = move s
+            "newMachine.description" => d.newMachine.description = move s
+            "serviceId" => d.serviceId = move s
+            "service.name" => d.service.name = move s
+            "service.description" => d.service.description = move s
+            "service.notifications" => d.service.notifications = a.checked
+            _ => {}
+        }
+    }
+}

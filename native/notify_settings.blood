@@ -1,0 +1,188 @@
+namespace native
+
+// The API catalog is the source of truth for all channel schemas. Only the
+// fields needed to revalidate secret values survive beyond config parsing.
+@derive(std.Json) priv struct NotificationField {
+    key: str, kind: str, required: bool, secret: bool, choices: Option<Vec<str>>, default: Option<str>,
+}
+@derive(std.Json) priv struct NotificationSchema { kind: str, name: str, per_incident: bool, fields: Vec<NotificationField> }
+@derive(std.Json) priv struct NotificationCatalog { kinds: Vec<NotificationSchema> }
+
+priv struct NotificationChannel {
+    name: str = "", per_incident: bool = false,
+    id: str, kind: str, values: Map<str, str> = Map.new<str, str>(), refs: Map<str, str> = Map.new<str, str>(),
+    referenced_fields: Vec<NotificationField> = [],
+}
+
+priv struct Notifications {
+    revision: str = "",
+    enabled: bool = false, dashboard: str = "", reminder_seconds: u64 = 0,
+    channels: Vec<NotificationChannel> = [], ranges: Vec<Cidr> = [], private_ca_file: str = "",
+}
+
+priv fn notification_line(value: str) -> bool {
+    if value.trim().is_empty() || value.len() > 2000 { return false }
+    for c in value.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+priv fn notification_url(url: str) -> bool {
+    if !notification_line(url) || url.contains("#") || url.contains("\\") { return false }
+    let parsed = http.parse_url(url) ?? return false
+    !parsed.host.contains("@") && parsed.port != 0
+}
+
+priv fn valid_setting(key: str, value: str) -> bool {
+    if !notification_line(value) { return false }
+    match key {
+        "port" => (std.num.parse_u16(value) ?? 0u16) > 0
+        "host" => valid_probe_host(value)
+        "from" => mailbox(value).is_some()
+        "to" | "cc" | "bcc" => {
+            for item in value.split(",") { if mailbox(item.trim()).is_none() { return false } }
+            true
+        }
+        "bot_token" => {
+            if value.len() > 128 { return false }
+            for c in value.chars() {
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-' { continue }
+                return false
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn notification_items(text: str) -> Vec<str> {
+    let items: Vec<str> = []
+    for raw in text.replace(";", ",").replace("\n", ",").split(",") {
+        let item = raw.trim()
+        if !item.is_empty() { items.push(move item) }
+    }
+    move items
+}
+
+priv fn notification_value(kind: str, f: NotificationField, raw: str) -> str fails { InvalidConfig } {
+    let value = raw.trim()
+    if f.kind == "list" {
+        let items = notification_items(value)
+        for item in items { if !notification_line(item) { fail InvalidConfig {} } }
+        value = std.text.join(items, if kind == "smtp" { ", " } else { "," })
+    }
+    if value.is_empty() {
+        if f.required { fail InvalidConfig {} }
+        return (f.default ?? "").clone()
+    }
+    match f.kind {
+        "url" => { if !notification_url(value) { fail InvalidConfig {} } }
+        "choice" => {
+            let .Some(choices) = f.choices else { fail InvalidConfig {} }
+            if !choices.contains(value) { fail InvalidConfig {} }
+        }
+        "int" => {
+            let number = std.num.parse_i64(value) ?? fail InvalidConfig {}
+            value = "$number"
+        }
+        "text" => { if !notification_line(value) { fail InvalidConfig {} } }
+        "list" => ()
+        _ => fail InvalidConfig {}
+    }
+    if (kind == "smtp" || kind == "telegram") && !valid_setting(f.key, value) { fail InvalidConfig {} }
+    if kind == "telegram" && f.key == "server_url" && value.contains("?") { fail InvalidConfig {} }
+    move value
+}
+
+priv fn notification_literal(d: yaml.Doc, v: yaml.NodeId, f: NotificationField) -> str fails { InvalidConfig } {
+    if f.kind == "list" && d.kind(v) is .Seq {
+        let items: Vec<str> = []
+        for i in 0..d.child_count(v) {
+            let item = d.at(v, i) ?? fail InvalidConfig {}
+            if d.as_bool(item).is_some() { fail InvalidConfig {} }
+            items.push(scalar(d, item)?)
+        }
+        return std.text.join(items, ",")
+    }
+    if d.as_bool(v).is_some() { fail InvalidConfig {} }
+    scalar(d, v)?
+}
+
+priv fn notification_channel(d: yaml.Doc, node: yaml.NodeId, id: str, legacy: bool, catalog: NotificationCatalog) -> NotificationChannel fails { InvalidConfig } {
+    let kind = if legacy { "telegram" } else { scalar(d, field(d, node, "kind")?)? }
+    if kind == "elks_46" { kind = "46elks" }
+    if kind == "messenger_360" { kind = "360messenger" }
+    for schema in catalog.kinds {
+        if schema.kind != kind { continue }
+        let allowed: Vec<str> = ["kind"]
+        for f in schema.fields { allowed.push(f.key.clone()) }
+        if legacy { allowed = ["dashboard_url", "reminder_seconds", "bot_token", "chat_id"] }
+        fields(d, node, allowed)?
+        let channel = NotificationChannel { id: id.clone(), kind: kind.clone(), name: schema.name.clone(), per_incident: schema.per_incident }
+        for f in schema.fields {
+            let value = (f.default ?? "").clone()
+            if d.get(node, f.key) is .Some(v) && !d.is_null(v) {
+                if f.kind == "bool" {
+                    value = if boolean(d, node, f.key, false)? { "true" } else { "false" }
+                } else if d.kind(v) is .Map {
+                    channel.refs.insert(f.key.clone(), secret_reference(d, v)?)
+                    channel.referenced_fields.push(f.clone())
+                    continue
+                } else {
+                    if f.secret { fail InvalidConfig {} }
+                    value = notification_value(kind, f, notification_literal(d, v, f)?)?
+                }
+            } else if f.required { fail InvalidConfig {} }
+            // False is absent for presence flags, except when overriding a true default.
+            if value.is_empty() || (f.kind == "bool" && value != "true" && f.default != .Some("true")) { continue }
+            channel.values.insert(f.key.clone(), move value)
+        }
+        if kind == "smtp" {
+            let user = channel.values.contains("username") || channel.refs.contains("username")
+            if user != channel.refs.contains("password") || (user && channel.values.lookup("security") is .Some("none")) { fail InvalidConfig {} }
+        }
+        return move channel
+    }
+    fail InvalidConfig {}
+}
+
+priv fn parse_notifications(d: yaml.Doc, root: yaml.NodeId) -> Notifications fails { InvalidConfig, std.Malformed, std.Overflow } {
+    let legacy = d.get(root, "telegram").is_some()
+    if legacy && d.get(root, "notifications").is_some() { fail InvalidConfig {} }
+    let .Some(node) = d.get(root, if legacy { "telegram" } else { "notifications" }) else { return Notifications {} }
+    let dashboard = scalar(d, field(d, node, "dashboard_url")?)?
+    if !notification_url(dashboard) || dashboard.contains("?") { fail InvalidConfig {} }
+    while dashboard.ends_with("/") { dashboard = dashboard[0..dashboard.len() - 1].clone() }
+    let reminder_seconds = number(d, node, "reminder_seconds", 0, 9223372036)?
+    if reminder_seconds != 0 && reminder_seconds < 60 { fail InvalidConfig {} }
+    let n = Notifications { dashboard, reminder_seconds }
+    if d.get(root, "network") is .Some(net) {
+        n.private_ca_file = optional_text(d, net, "private_ca_file", "")?
+        // The enclosing config parser enforces explicit --local opt-in for loopback.
+        if d.get(net, "allowed_cidrs").is_some() { n.ranges = cidrs(d, net, true)? }
+    }
+    let catalog = std.json.decode<NotificationCatalog>(provider_catalog()) ?? fail InvalidConfig {}
+    if legacy { n.channels.push(notification_channel(d, node, "telegram", true, catalog)?) }
+    else {
+        fields(d, node, ["dashboard_url", "reminder_seconds", "channels"])?
+        if d.get(node, "channels") is .Some(channels) {
+            if !(d.kind(channels) is .Map) || d.pair_count(channels) > 32 { fail InvalidConfig {} }
+            if d.pair_count(channels) > 0 {
+                for (id, item) in entries(d, node, "channels")? { n.channels.push(notification_channel(d, item, id, false, catalog)?) }
+            }
+        }
+    }
+    n.enabled = !n.channels.is_empty()
+    move n
+}
+
+priv fn resolve_notification(channel: NotificationChannel) -> Option<Map<str, str>> needs { std.sys.Env, std.sys.Fs } {
+    let values = channel.values.clone()
+    for f in channel.referenced_fields {
+        let reference = channel.refs.get(f.key) ?? return .None
+        let raw = read_secret(reference) ?? return .None
+        let value = notification_value(channel.kind, f, raw) ?? return .None
+        if value.is_empty() { return .None }
+        values.insert(f.key.clone(), move value)
+    }
+    .Some(move values)
+}

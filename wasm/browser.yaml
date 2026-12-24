@@ -1,0 +1,11 @@
+network:
+  allowed_cidrs: [10.20.30.40/32]
+machines:
+  lab:
+    name: Lab
+    services:
+      photos:
+        name: Photos
+        paused: true
+        checks:
+          web: {kind: http, name: Web, url: 'http://10.20.30.40/photos'}

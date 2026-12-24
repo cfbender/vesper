@@ -1,0 +1,30 @@
+# Local fixture only. The demo requires explicit loopback opt-in.
+network:
+  allowed_cidrs: [127.0.0.1/32]
+defaults:
+  interval_seconds: 5
+  timeout_seconds: 3
+  failure_threshold: 3
+  recovery_threshold: 2
+machines:
+  lab:
+    name: Home lab
+    services:
+      media:
+        name: Media server
+        checks:
+          health: {kind: http, name: HTTP, url: 'http://127.0.0.1:18765/health', body_contains: Healthy}
+          port: {kind: tcp, name: TCP, host: 127.0.0.1, port: 18765, interval_seconds: 10}
+      photos:
+        name: Photos
+        checks:
+          health: {kind: http, name: HTTP, url: 'http://127.0.0.1:18765/photos'}
+          port: {kind: tcp, name: TCP, host: 127.0.0.1, port: 18765}
+  nas:
+    name: Storage
+    services:
+      backup:
+        name: Backups
+        checks:
+          health: {kind: http, name: HTTP, url: 'http://127.0.0.1:18765/backup'}
+          port: {kind: tcp, name: TCP, host: 127.0.0.1, port: 18765}

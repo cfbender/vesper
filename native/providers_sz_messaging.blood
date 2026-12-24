@@ -1,0 +1,83 @@
+namespace native
+
+priv fn sz_threema(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> {
+    let key = match s.get("recipient_type") ?? "identity" {
+        "phone" => "phone"
+        "email" => "email"
+        "identity" => "to"
+        _ => return .None
+    }
+    let from = form_value(s.get("sender_identity") ?? return .None)
+    let to = form_value(s.get("recipient") ?? return .None)
+    let secret = form_value(s.get("secret") ?? return .None)
+    let data = "from=$from&$key=$to&secret=$secret&text=${form_value(provider_text(m))}"
+    let r = provider_form("https://msgapi.threema.ch/send_simple", data)
+    r.headers.append("Accept", "*/*") ?? return .None
+    .Some(move r)
+}
+
+priv fn sz_messaging(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let text = provider_text(m)
+    if kind == "vk" {
+        let peer = s.get("peer_id") ?? return .None
+        let token = form_value(s.get("access_token") ?? return .None)
+        let version = form_value(s.get("api_version") ?? "5.199")
+        let skip = if (s.get("dont_parse_links") ?? "false") == "true" { "1" } else { "0" }
+        // Retries for this peer and event must reuse the same nonzero ID.
+        let stamp = m.at.replace("Z", "+00:00")
+        let digest = sha256(std.bytes.of_str("$peer\n$stamp\n$text"))
+        let id = digest[0].to_u64() % 128
+        for i in 1..4 { id = id * 256 + digest[i].to_u64() }
+        if id == 0 { id = 1 }
+        let data = "access_token=$token&v=$version&peer_id=${form_value(peer)}&message=${form_value(text)}&dont_parse_links=$skip&random_id=$id"
+        return .Some(provider_form("https://api.vk.ru/method/messages.send", data))
+    }
+    if kind == "vkteams" {
+        let base = s.get("base_url") ?? "https://myteam.mail.ru"
+        let url = provider_join(base, "bot/v1/messages/sendText")
+        let token = form_value(s.get("bot_token") ?? return .None)
+        let chat = form_value(s.get("chat_id") ?? return .None)
+        return .Some(http.ClientRequest.get("$url?token=$token&chatId=$chat&text=${form_value(text)}"))
+    }
+    if kind == "waha" {
+        let url = provider_join(s.get("server_url") ?? return .None, "api/sendText")
+        let session = std.json.encode(s.get("session") ?? "default")
+        let chat = std.json.encode(s.get("chat_id") ?? return .None)
+        let r = provider_json(url, "{\"session\":$session,\"chatId\":$chat,\"text\":${std.json.encode(text)}}")
+        r.headers.append("Accept", "application/json") ?? return .None
+        if s.lookup("api_key") is .Some(key) { r.headers.append("X-Api-Key", key) ?? return .None }
+        return .Some(move r)
+    }
+    if kind == "wecom" {
+        let key = form_value(s.get("bot_key") ?? return .None)
+        let mobiles = sz_list(s.get("mentioned_mobile_list") ?? "")
+        if text.len() > 2048 { text = "${text[..text.floor_char_boundary(2045)]}…" }
+        let data = "{\"msgtype\":\"text\",\"text\":{\"content\":${std.json.encode(text)}"
+        if !mobiles.is_empty() { data.push(",\"mentioned_mobile_list\":${std.json.encode(mobiles)}") }
+        return .Some(provider_json("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=$key", "$data}}"))
+    }
+    if kind == "whapi" {
+        let url = provider_join(s.get("server_url") ?? "https://gate.whapi.cloud", "messages/text")
+        let token = s.get("auth_token") ?? return .None
+        let recipient = std.json.encode(s.get("recipient") ?? return .None)
+        let r = provider_json(url, "{\"to\":$recipient,\"body\":${std.json.encode(text)}}")
+        r.headers.append("Authorization", "Bearer $token") ?? return .None
+        r.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move r)
+    }
+    if kind == "wpush" {
+        let key = form_value(s.get("api_key") ?? return .None)
+        let title = form_value(sz_truncate(m.title, 255))
+        let channel = form_value(s.get("channel") ?? "wechat")
+        let data = "apikey=$key&title=$title&content=${form_value(m.line)}&url=${form_value(m.link)}&channel=$channel"
+        return .Some(provider_form("https://api.wpush.cn/api/v1/send", data))
+    }
+    if kind == "wxpusher" {
+        let tokens = sz_required(s, "spt") ?? return .None
+        if tokens.len() > 10 { return .None }
+        let title = std.json.encode(sz_truncate(m.title, 100))
+        let data = "{\"content\":${std.json.encode(text)},\"summary\":$title,\"contentType\":1,\"sptList\":${std.json.encode(tokens)},\"url\":${std.json.encode(m.link)}}"
+        return .Some(provider_json("https://wxpusher.zjiecode.com/api/send/message/simple-push", data))
+    }
+    .None
+}

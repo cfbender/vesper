@@ -1,0 +1,277 @@
+namespace native
+
+priv fn or_segment(value: str) -> str {
+    form_value(value).replace("+", "%20").replace("%7E", "~")
+}
+
+priv fn or_truncate(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let count = 0u64
+    let end = 0u64
+    for i in 0..value.len() {
+        if !value.is_char_boundary(i) { continue }
+        count += 1
+        if count == limit { end = i }
+        if count > limit { return "${value[0..end]}…" }
+    }
+    value.clone()
+}
+
+priv fn or_list(value: str) -> Vec<str> {
+    let items: Vec<str> = []
+    for item in value.split(",") {
+        let trimmed = item.trim()
+        if !trimmed.is_empty() { items.push(move trimmed) }
+    }
+    move items
+}
+
+priv fn or_sms(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> {
+    let phone = std.json.encode(s.get("phone_number") ?? return .None)
+    let login = s.get("login") ?? return .None
+    let long = s.lookup("allow_long_sms") is .Some("true")
+    let limit: u64 = if kind == "octopush" { 600 } else if long { 639 } else { 159 }
+    let text = provider_text(m)
+    let ascii = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        if text.byte(i) < 128 { ascii.push_byte(text.byte(i)) }
+        if ascii.len() == limit { break }
+    }
+    let data = "{\"text\":${std.json.encode(ascii.to_str() ?? return .None)}"
+    if s.lookup("sender_name") is .Some(sender) { data.push(",\"sender\":${std.json.encode(sender)}") }
+    if kind == "octopush" {
+        let route = s.get("sms_type") ?? "sms_premium"
+        if route != "sms_premium" && route != "sms_low_cost" { return .None }
+        data.push(",\"recipients\":[{\"phone_number\":$phone}],\"type\":\"$route\",\"purpose\":\"alert\"}")
+        let request = provider_json("https://api.octopush.com/v1/public/sms-campaign/send", data)
+        request.headers.append("api-key", s.get("api_key") ?? return .None) ?? return .None
+        request.headers.append("api-login", login) ?? return .None
+        request.headers.append("cache-control", "no-cache") ?? return .None
+        return .Some(move request)
+    }
+    let route = s.get("sms_type") ?? "3"
+    if route != "0" && route != "1" && route != "3" && route != "4" { return .None }
+    data.push(",\"recipients\":[$phone],\"type\":$route,\"long-sms\":$long}")
+    let request = provider_json("https://promosms.com/api/rest/v3_2/sms", data)
+    let auth = provider_basic(login, s.get("password") ?? return .None)
+    request.headers.append("Authorization", auth) ?? return .None
+    request.headers.append("Accept", "application/json") ?? return .None
+    .Some(move request)
+}
+
+priv fn or_ooredoo(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> {
+    let numbers: Vec<str> = []
+    let to = s.get("to") ?? return .None
+    for item in to.replace(",", " ").replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        let number = item.replace("+", "")
+        if number.is_empty() { continue }
+        let digits: Option<u64> = try std.num.parse_u64(number)
+        if number.len() == 7 && digits.is_some() { number = "960$number" }
+        numbers.push(move number)
+    }
+    // The native request interface cannot deliver a second batch.
+    if numbers.is_empty() || numbers.len() > 20 { return .None }
+    let batch = std.text.join(numbers, " ")
+    let url = s.get("server_url") ?? "https://o-papi1-lb01.ooredoo.mv/bulk_sms/v2"
+    let user = s.get("username") ?? return .None
+    let key = std.bytes.of_str(s.get("access_key") ?? return .None)
+    let encoded = std.enc.base64_str(key.view_of(), .Standard)
+    let token = s.get("bearer_token") ?? return .None
+    let data = "username=${form_value(user)}&access_key=${form_value(encoded)}&message=${form_value(provider_text(m))}&batch=${form_value(batch)}"
+    let request = provider_form(url, data)
+    request.headers.append("Authorization", "Bearer $token") ?? return .None
+    .Some(move request)
+}
+
+priv fn or_plivo(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> {
+    let id = s.get("auth_id") ?? return .None
+    let auth = provider_basic(id, s.get("auth_token") ?? return .None)
+    let src = std.json.encode(s.get("from_number") ?? return .None)
+    let dst = std.json.encode(s.get("to_number") ?? return .None)
+    let base = "https://api.plivo.com/v1/Account/${or_segment(id)}"
+    let mode = s.get("message_type") ?? "sms"
+    let text = provider_text(m)
+    let request = if mode == "call" {
+        let answer = s.get("answer_url") ?? return .None
+        let end = answer.find("#") ?? answer.len()
+        let url = answer[0..end].clone()
+        let _ = http.parse_url(url) ?? return .None
+        let start = url.find("?") ?? url.len()
+        let target = "${url[0..start]}?"
+        if start < url.len() {
+            let pairs = http.parse_query_pairs(url[start + 1..url.len()].clone().replace("+", "%20")) ?? return .None
+            for (key, value) in pairs {
+                if key != "message" { target.push("${form_value(key)}=${form_value(value)}&") }
+            }
+        }
+        target.push("message=${form_value(text)}${answer[end..answer.len()]}")
+        provider_json("$base/Call/", "{\"from\":$src,\"to\":$dst,\"answer_method\":\"GET\",\"answer_url\":${std.json.encode(target)}}")
+    } else if mode == "sms" {
+        provider_json("$base/Message/", "{\"src\":$src,\"dst\":$dst,\"text\":${std.json.encode(text)}}")
+    } else { return .None }
+    request.headers.append("Authorization", auth) ?? return .None
+    .Some(move request)
+}
+
+priv fn or_pushover(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> {
+    let token = std.json.encode(s.get("app_token") ?? return .None)
+    let user = std.json.encode(s.get("user_key") ?? return .None)
+    let priority = std.num.parse_i64(s.get("priority") ?? "0") ?? return .None
+    if priority < -2 || priority > 2 { return .None }
+    if m.status == "up" && priority == 2 { priority = 1 }
+    let timestamp = (std.time.parse_rfc3339(m.at) ?? return .None).ns / 1000000000
+    let title = std.json.encode(or_truncate(m.title, 250))
+    let message = std.json.encode(or_truncate(m.line, 1024))
+    let data = "{\"token\":$token,\"user\":$user,\"title\":$title,\"message\":$message,\"url\":${std.json.encode(m.link)},\"url_title\":\"Open in Vesper\",\"priority\":$priority,\"timestamp\":$timestamp"
+    if priority == 2 { data.push(",\"retry\":30,\"expire\":3600") }
+    let key = if m.status == "up" && s.contains("sound_up") { "sound_up" } else { "sound" }
+    if s.lookup(key) is .Some(sound) { data.push(",\"sound\":${std.json.encode(sound)}") }
+    if s.lookup("device") is .Some(device) { data.push(",\"device\":${std.json.encode(device)}") }
+    if s.lookup("ttl") is .Some(raw) {
+        let ttl = std.num.parse_i64(raw) ?? return .None
+        if ttl <= 0 { return .None }
+        data.push(",\"ttl\":$ttl")
+    }
+    data.push("}")
+    .Some(provider_json("https://api.pushover.net/1/messages.json", data))
+}
+
+priv fn providers_or(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> {
+    if kind == "octopush" || kind == "promosms" { return or_sms(s, m, kind) }
+    if kind == "ooredoo" { return or_ooredoo(s, m) }
+    if kind == "plivo" { return or_plivo(s, m) }
+    if kind == "pushover" { return or_pushover(s, m) }
+    let title = std.json.encode(m.title)
+    let summary = std.json.encode(m.line)
+    let body = std.json.encode("${m.line}\n${m.link}")
+    let link = std.json.encode(m.link)
+    let dedup = dedup_key(m)
+    let url = ""
+    let data = ""
+    let header = "Authorization"
+    let auth = ""
+    if kind == "onebot" {
+        url = provider_join(s.get("server_url") ?? return .None, "send_msg")
+        let receiver = std.num.parse_i64(s.get("receiver_id") ?? return .None) ?? return .None
+        let mode = s.get("message_type") ?? "private"
+        if mode != "private" && mode != "group" { return .None }
+        let key = if mode == "group" { "group_id" } else { "user_id" }
+        data = "{\"message\":${std.json.encode(provider_text(m))},\"auto_escape\":true,\"message_type\":\"$mode\",\"$key\":$receiver}"
+        if s.lookup("access_token") is .Some(token) { auth = "Bearer $token" }
+    } else if kind == "onechat" {
+        url = "https://chat-api.one.th/message/api/v1/push_message"
+        auth = "Bearer ${s.get("access_token") ?? return .None}"
+        let receiver = s.get("receiver_id") ?? return .None
+        let bot = s.get("bot_id") ?? return .None
+        data = "{\"to\":${std.json.encode(receiver)},\"bot_id\":${std.json.encode(bot)},\"type\":\"text\",\"message\":${std.json.encode(provider_text(m))}}"
+    } else if kind == "onesender" {
+        url = s.get("url") ?? return .None
+        auth = "Bearer ${s.get("token") ?? return .None}"
+        let mode = s.get("recipient_type") ?? "private"
+        if mode != "group" && mode != "private" { return .None }
+        let recipient = if mode == "group" { "group" } else { "individual" }
+        let receiver = s.get("receiver") ?? return .None
+        let to = if mode == "group" { "$receiver@g.us" } else { "$receiver@s.whatsapp.net" }
+        data = "{\"to\":${std.json.encode(to)},\"type\":\"text\",\"recipient_type\":\"$recipient\",\"text\":{\"body\":${std.json.encode(provider_text(m))}}}"
+    } else if kind == "openwa" {
+        let chats = or_list(s.get("chat_ids") ?? return .None)
+        if chats.len() != 1 { return .None }
+        let session = or_segment(s.get("session") ?? return .None)
+        url = provider_join(s.get("server_url") ?? return .None, "api/sessions/$session/messages/send-text")
+        header = "X-Api-Key"
+        auth = s.get("api_key") ?? return .None
+        data = "{\"chatId\":${std.json.encode(chats[0])},\"text\":${std.json.encode(provider_text(m))}}"
+    } else if kind == "opsgenie" {
+        let zone = s.get("region") ?? "us"
+        if zone != "eu" && zone != "us" { return .None }
+        url = if zone == "eu" { "https://api.eu.opsgenie.com/v2/alerts" } else { "https://api.opsgenie.com/v2/alerts" }
+        auth = "GenieKey ${s.get("api_key") ?? return .None}"
+        let alias = dedup.replace("/", "-")
+        let description = "${m.line}\n${m.link}"
+        if m.status == "up" {
+            url.push("/${or_segment(alias)}/close?identifierType=alias")
+            data = "{\"source\":\"Vesper\",\"note\":${std.json.encode(or_truncate(description, 25000))}}"
+        } else {
+            let priority = if m.status == "test" { "P5" } else { s.get("priority") ?? "P3" }
+            data = "{\"message\":${std.json.encode(or_truncate(m.title, 130))},\"alias\":${std.json.encode(alias)},\"description\":${std.json.encode(or_truncate(description, 15000))},\"source\":\"Vesper\",\"priority\":${std.json.encode(priority)}"
+            if m.status != "test" { data.push(",\"entity\":${std.json.encode(or_truncate(m.id, 512))}") }
+            data.push("}")
+        }
+    } else if kind == "opsimate" {
+        url = provider_join(s.get("server_url") ?? return .None, "api/v1/alerts/custom")
+        header = "x-api-token"
+        auth = s.get("api_token") ?? return .None
+        let status = if m.status == "up" { "resolved" } else { "firing" }
+        let severity = if m.status == "test" { "info" } else { "critical" }
+        data = "{\"id\":${std.json.encode(dedup)},\"status\":\"$status\",\"alertName\":$title,\"summary\":$summary,\"alertUrl\":$link,\"severity\":\"$severity\",\"tags\":{\"source\":\"vesper\""
+        if m.status != "test" { data.push(",\"service\":${std.json.encode(m.id)}") }
+        data.push("}}")
+    } else if kind == "pagertree" {
+        url = s.get("integration_url") ?? return .None
+        if m.status == "up" {
+            if (s.get("auto_resolve") ?? "resolve") != "resolve" { return .None }
+            data = "{\"event_type\":\"resolve\",\"id\":${std.json.encode(dedup)}}"
+        } else {
+            let urgency = s.get("urgency") ?? "medium"
+            data = "{\"event_type\":\"create\",\"id\":${std.json.encode(dedup)},\"title\":$title,\"description\":$body,\"urgency\":${std.json.encode(urgency)}}"
+        }
+    } else if kind == "pinglet" {
+        url = s.get("topic_url") ?? return .None
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        auth = "Bearer ${s.get("api_key") ?? return .None}"
+        let priority = if m.status == "down" { "urgent" } else { "normal" }
+        let level = if m.status == "down" { "error" } else if m.status == "up" { "success" } else { "info" }
+        data = "{\"title\":$title,\"message\":$body,\"priority\":\"$priority\",\"level\":\"$level\"}"
+    } else if kind == "pumble" {
+        url = s.get("webhook_url") ?? return .None
+        let color = if m.status == "down" { "#DC3645" } else { "#5BDD8B" }
+        data = "{\"attachments\":[{\"title\":$title,\"text\":$body,\"color\":\"$color\"}]}"
+    } else if kind == "pushbullet" {
+        url = "https://api.pushbullet.com/v2/pushes"
+        header = "Access-Token"
+        auth = s.get("access_token") ?? return .None
+        data = "{\"type\":\"link\",\"title\":$title,\"body\":$summary,\"url\":$link}"
+    } else if kind == "pushdeer" {
+        url = provider_join(s.get("server_url") ?? "https://api2.pushdeer.com", "message/push")
+        let key = s.get("push_key") ?? return .None
+        let desp = "${m.line}\n\n${m.link}"
+        data = "{\"pushkey\":${std.json.encode(key)},\"text\":$title,\"desp\":${std.json.encode(desp)},\"type\":\"markdown\"}"
+    } else if kind == "pushplus" {
+        url = "https://www.pushplus.plus/send"
+        let token = s.get("token") ?? return .None
+        data = "{\"token\":${std.json.encode(token)},\"title\":${std.json.encode(or_truncate(m.title, 100))},\"content\":$body,\"template\":\"txt\""
+        if s.lookup("topic") is .Some(topic) { data.push(",\"topic\":${std.json.encode(topic)}") }
+        data.push("}")
+    } else if kind == "pushy" {
+        let key = s.get("api_key") ?? return .None
+        url = "https://api.pushy.me/push?api_key=${form_value(key)}"
+        let device = s.get("device_token") ?? return .None
+        data = "{\"to\":${std.json.encode(device)},\"data\":{\"title\":$title,\"message\":$summary,\"url\":$link},\"notification\":{\"title\":$title,\"body\":$body,\"badge\":1,\"sound\":\"ping.aiff\"}}"
+    } else if kind == "resend" {
+        url = "https://api.resend.com/emails"
+        auth = "Bearer ${s.get("api_key") ?? return .None}"
+        let name = s.get("from_name") ?? "Vesper"
+        let email = s.get("from_email") ?? return .None
+        let sender = "$name <$email>"
+        let to = or_list(s.get("to") ?? return .None)
+        if to.is_empty() || to.len() > 50 { return .None }
+        let subject = m.title.clone()
+        if s.lookup("subject_prefix") is .Some(prefix) { subject = "$prefix $subject" }
+        data = "{\"from\":${std.json.encode(sender)},\"to\":${std.json.encode(to)},\"subject\":${std.json.encode(subject)},\"text\":$body}"
+    } else if kind == "rocket_chat" {
+        url = s.get("webhook_url") ?? return .None
+        if m.status == "test" { data = "{\"text\":${std.json.encode(provider_text(m))}" }
+        else {
+            let color = if m.status == "down" { "#ff0000" } else { "#32cd32" }
+            data = "{\"text\":$title,\"attachments\":[{\"title\":$title,\"title_link\":$link,\"text\":$summary,\"color\":\"$color\"}]"
+        }
+        for key in ["username", "icon_emoji", "channel"] {
+            if s.lookup(key) is .Some(value) { data.push(",\"$key\":${std.json.encode(value)}") }
+        }
+        data.push("}")
+    } else { return .None }
+    let request = provider_json(url, data)
+    if !auth.is_empty() { request.headers.append(header, auth) ?? return .None }
+    if kind == "openwa" { request.headers.append("Accept", "application/json") ?? return .None }
+    .Some(move request)
+}

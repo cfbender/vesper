@@ -1,0 +1,65 @@
+namespace native
+
+test "G-N providers build valid requests for problems, recoveries and tests" {
+    provide { OpenSSL } {
+        let s = Map.new<str, str>()
+        for key in ["url", "server_url", "base_url", "webhook_url", "homeserver_url"] { s.insert(key.clone(), "https://host.invalid/") }
+        for key in ["token", "api_key", "device_token", "application_token", "access_token", "bot_token", "auth_token", "channel_access_token", "bot_secret"] {
+            s.insert(key.clone(), "secret")
+        }
+        for key in ["from", "to", "trigger_id", "variable_id", "channel_id", "user_id", "target_id", "chat_id", "recipients", "receiver_id", "conversation_token", "device_id"] {
+            s.insert(key.clone(), "123")
+        }
+        s.insert("platform", "android")
+        s.insert("room_id", "!room:host.invalid")
+        s.insert("send_silent_up", "true")
+        s.insert("icon_emoji", ":ok:  :alert:")
+        for status in ["down", "up", "test"] {
+            let m = NotificationMessage { id: "lab/api", title: "Alert", line: "A&B", link: "link", status: status.clone(), at: "now" }
+            for kind in ["goalert", "google_chat", "google_sheets", "gorush", "gotify", "grafana_oncall", "gtx_messaging", "halopsa", "heii_oncall", "home_assistant", "indigo", "jira_service_management", "keep", "kook", "line", "lunasea", "matrix", "mattermost", "max", "360messenger", "milky", "nextcloud_talk", "notifery", "notifyapp"] {
+                let request = providers_gn(s, m, kind) ?? http.ClientRequest.post("")
+                assert !request.url.is_empty()
+                if kind == "goalert" || kind == "gtx_messaging" {
+                    if request.body is .Text { data } {
+                        assert data.contains("A%26B")
+                        assert data.contains("action=close") == (kind == "goalert" && status == "up")
+                    } else { assert false }
+                    continue
+                }
+                if request.body is .Json { data } {
+                    let _ = std.json.format_pretty(data)?
+                    if kind == "google_chat" { assert data.contains("A&amp;B") }
+                    if kind == "mattermost" { assert data.contains(":alert:") == (status == "down") }
+                    if kind == "matrix" {
+                        assert request.method is .Put
+                        assert request.url.contains("/rooms/%21room%3Ahost.invalid/send/m.room.message/")
+                    }
+                    if kind == "nextcloud_talk" {
+                        assert (request.headers.get("X-Nextcloud-Talk-Bot-Signature") ?? "") == "38339f73420e6bdb0647eb7cf135b1e162cdc3dee4134b4ed08d8da165077dbf"
+                        assert data.contains("\"silent\":true") == (status == "up")
+                    }
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "G-N builders reject unsupported multi-request operations and invalid destinations" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "api", title: "Alert", line: "Down", link: "link", status: "down", at: "now" }
+        let s = Map.new<str, str>()
+        s.insert("url", "https://host.invalid")
+        s.insert("server_url", "https://host.invalid")
+        s.insert("service", "notify.bad/action")
+        s.insert("access_token", "secret")
+        s.insert("auth_token", "secret")
+        s.insert("recipients", "123,456")
+        s.insert("api_key", "secret")
+        s.insert("variable_id", "123")
+        s.insert("action_group_id", "456")
+        for kind in ["home_assistant", "360messenger", "indigo", "microsoft_graph", "unknown"] {
+            assert providers_gn(s, m, kind).is_none()
+        }
+        assert gn_clip("é🦉ab", 3) == "é🦉…"
+    }
+}
