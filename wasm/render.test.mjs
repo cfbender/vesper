@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { defaultCheck, exportYaml, editDraft, validateDraft } from '../web/src/editor/draft.ts';
+import YAML from 'yaml';
 import { parse, dashboard } from './bridge.js';
-import { editorController } from '../web/dist/assets/wasm/editor.js';
+import { editorController } from './dist/assets/wasm/editor.js';
 
-const bytes = await readFile(new URL('../web/dist/assets/wasm/dashboard.wasm', import.meta.url));
+const bytes = await readFile(new URL('./dist/assets/wasm/dashboard.wasm', import.meta.url));
 const { instance, module } = await WebAssembly.instantiate(bytes);
 assert.deepEqual(WebAssembly.Module.imports(module), []);
 const { render, openDraft, openDashboard } = dashboard(instance);
-const YAML = createRequire(new URL('../web/package.json', import.meta.url))('yaml');
+const defaultCheck = (kind = 'http') => ({
+  kind, name: '', enabled: true, url: null, host: null, port: null, expected_status: 200,
+  body_contains: null, headers: {}, follow_redirects: false, token: null,
+  expected_interval_seconds: 300, grace_seconds: 60, interval_seconds: null, timeout_seconds: null,
+  failure_threshold: null, recovery_threshold: null, stale_after_seconds: null,
+});
 const now = Date.UTC(2026, 11, 24, 5, 30);
 const check = {
   id: 'lab/cloud/http', name: 'HTTP', kind: 'http', health: 'suspect', last_checked: new Date(now),
@@ -132,7 +136,7 @@ test('editor escapes draft markup and preserves file references in YAML', async 
   assert.doesNotMatch(html, /<script>/);
 });
 
-test('Wasm preserves hidden fields and exports the same service as the React editor', async t => {
+test('YAML and save preserve hidden fields and edited secret references', async t => {
   const raw = { name: 'On', description: 'first\nsecond 🛰', paused: true, icon: 'server', notifications: false,
     depends_on: ['lab/storage'], maintenance: [{ start: '2026-12-24T23:00:00Z', end: '2026-12-25T00:00:00Z', repeat_weekly: true }],
     extra: { keep: ['001', null, '2026-12-24', false] }, checks: {
@@ -152,14 +156,16 @@ test('Wasm preserves hidden fields and exports the same service as the React edi
   editor.input({ name: 'checks.0.headers.0.ref.value', value: '/run/key' });
   const expected = structuredClone(raw);
   expected.checks.web.headers.Authorization = { file: '/run/key' };
-  const reference = editDraft('lab', '001', config);
-  reference.checks[0].headers[0].ref = { file: '/run/key' };
-  assert.deepEqual(YAML.parse(editor.view().draft.yaml), YAML.parse(exportYaml(reference)));
+  const exported = structuredClone(expected);
+  for (const check of Object.values(exported.checks)) {
+    for (const key of Object.keys(check)) if (check[key] === null) delete check[key];
+  }
+  assert.deepEqual(YAML.parse(editor.view().draft.yaml), { '001': exported });
   await editor.save(true);
   assert.deepEqual(body, { revision: config.revision, service: expected });
 });
 
-test('validation blocks writes and follows the reference across check types', t => {
+test('validation blocks writes and identifies invalid fields across check types', t => {
   const session = openDraft();
   t.after(session.close);
   const send = (edit, fields) => session.dispatch({ edit, icons: [], ...fields });
@@ -180,8 +186,18 @@ test('validation blocks writes and follows the reference across check types', t 
   send('add-window', { start: '2026-12-24T10:00:00Z', end: '2026-12-24T09:59:59Z' });
   const { draft, save } = send('save');
   assert.equal(save, null);
-  assert.equal(Object.keys(draft.errors).length, 9);
-  assert.deepEqual(draft.errors, validateDraft(draft, { machines: { lab: { services: {} } } }));
+  const [http, tcp, push] = draft.checks;
+  assert.deepEqual(draft.errors, {
+    'maint:0': 'End must be after start',
+    [`check:${http.key}:url`]: 'Enter a URL',
+    [`check:${http.key}:expected_status`]: 'Enter an HTTP status from 100 to 599',
+    [`check:${http.key}:header:${http.headers[0].key}`]: 'Enter a secret reference',
+    [`check:${http.key}:header:${http.headers[1].key}`]: 'Duplicate header',
+    [`check:${tcp.key}:host`]: 'Enter a host or IP address',
+    [`check:${tcp.key}:port`]: 'Enter a whole number from 1 to 65535',
+    [`check:${push.key}:id`]: 'Check IDs must be unique',
+    [`check:${push.key}:grace_seconds`]: 'Enter zero or more seconds',
+  });
 });
 
 test('a late probe stays attached to the edited row after another row is removed', async t => {

@@ -16,7 +16,7 @@ priv fn group(checks: Vec<Config>) -> Vec<Service> {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    provide { std.os.Libc, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.os.Libc, http.DnsLookup, std.tasks.PoolTasks, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         provide { ui.WindowHost, IconDecoder, OpenSSL } {
             if OpenSSL.init() != 1 { std.sys.Stdio.eprintln("Cannot initialize OpenSSL"); return 1 }
             command(std.os.args(), Listener {})?

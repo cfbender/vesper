@@ -1,9 +1,14 @@
 # Move a Rust Vesper database to native Vesper
 
+> [!WARNING]
+> **The published image now runs Blood, not Rust. Do not perform a normal pull-and-restart upgrade on an existing Rust installation.** Stop the old server and follow this offline procedure first. Blood uses `vesper-native.db`; renaming `vesper.db` does not convert it. Keep the original database and old image digest: rollback cannot use the Blood database or recover post-cutover changes automatically.
+
 This is a one-time, offline conversion, not an in-place upgrade or a sync.
 Use Python 3.9+ with the standard `sqlite3` module and SQLite 3.22+ on Linux.
 Only `migrate.py` needs to go into a migration image. The native runtime does
-not need Python or Rust.
+not need Python or Rust. Rust and React have been removed from the current
+build; use the old server's pinned revision when consulting its implementation.
+The root `Dockerfile` retains the `migration` and `tests` targets.
 
 ## Cutover
 
@@ -52,7 +57,7 @@ not need Python or Rust.
 
 ## Recipient keys and replay protection
 
-Rust's `crates/engine/src/notify.rs` stores `channel:16hex` (first eight SHA-256
+The former Rust server's `crates/engine/src/notify.rs` stores `channel:16hex` (first eight SHA-256
 bytes over newline-joined destination **values**). `delivery_identity.blood`
 uses `channel:64hex` (full SHA-256 over provider kind and ordered `key=value`
 lines). The old digest cannot be translated from SQLite alone. Matching only
@@ -115,5 +120,7 @@ send immediately. No migration can detect an accepted but unrecorded request.
   credentials, icons or other files are migrated.
 
 For CI, after building `native/native`, run `python3 native/migration_smoke.py`
-from the repository root. It uses the Rust store's actual migration SQL,
-temporary files and a loopback probe/webhook only.
+from the repository root. It uses retained legacy-schema fixtures,
+temporary files and a loopback probe/webhook only. The root image's `tests`
+target also runs it; building the separate `migration` target does not require
+the removed Rust source tree or a Rust compiler.

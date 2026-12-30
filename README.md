@@ -2,7 +2,10 @@
 
 A status monitor for your homelab. You describe machines and services in YAML; Vesper probes them, records history in SQLite and can send incidents to the notification services Uptime Kuma supports, from Telegram, Discord and ntfy to email, SMS gateways and PagerDuty. It ships as one container with a web UI.
 
-Rust remains the published server. The experimental [Blood daemon and desktop client](native/README.md) have a separate Linux container and [offline migration guide](native/MIGRATION.md). You can also [try the Blood WebAssembly dashboard alongside React](wasm/README.md) on the Blood daemon.
+The server and [desktop client](native/README.md) are written in Blood. The [Blood WebAssembly dashboard](wasm/README.md) is the only web UI, served at `/` with hash-based navigation; `/wasm/` remains a compatibility entry point.
+
+> [!WARNING]
+> **Upgrading from Rust is an offline migration, not a normal image update.** The Blood server uses `vesper-native.db`, not `vesper.db`. Stop the old server, preserve its database and image for rollback, and follow the [migration guide](native/MIGRATION.md) before starting the new image. Do not rename or open the old database with Blood. Rust and React are no longer shipped. Blood 0.0.28 is pre-alpha; verify your configuration and notification destinations before cutover.
 
 ![Vesper overview: four machines with their services, Sonarr down, MinIO paused, Paperless-ngx in maintenance](.github/readme/overview-desktop.png)
 
@@ -144,7 +147,7 @@ Discovery writes these into `_labels.yaml`. Your own files are merged over that 
 
 ## Install from GHCR
 
-Use the published image, `ghcr.io/cfbender/vesper`. It is public and built for linux/amd64. No checkout, Rust or Node toolchain is needed.
+Use the published image, `ghcr.io/cfbender/vesper`. It is public and built for linux/amd64. No checkout, Blood or Node toolchain is needed. Existing Rust installations must complete the [offline migration](native/MIGRATION.md) first.
 
 | Tag | Meaning |
 | --- | --- |
@@ -203,7 +206,7 @@ The image runs `vesper serve` by default. Other commands are `vesper validate`, 
 | `VESPER_TRUSTED_PROXIES` | (none) | Comma-separated CIDRs of the reverse proxy's immediate address. Other peers get 403 |
 | `VESPER_CONFIG_DIR` | `/config` | YAML root |
 | `VESPER_CONFIG_READ_ONLY` | `false` | `true` makes the UI view-only: no adding or editing services |
-| `VESPER_DATA_DIR` | `/data` | SQLite (`vesper.db`) and uploaded icons |
+| `VESPER_DATA_DIR` | `/data` | SQLite (`vesper-native.db`) and uploaded icons |
 | `VESPER_SECRETS_DIR` | `/run/secrets` | Files for `{file: name}` references and the private CA |
 | `VESPER_STATIC_DIR` | `/app/web` | Built web UI |
 | `VESPER_LISTEN` | `0.0.0.0:8080` | Listen address |
@@ -244,7 +247,7 @@ Vesper is single-tenant. The deployment boundary is the security model; [docs/se
 - **Checks are HTTP(S), TCP and push only.** There are no ICMP, DNS or certificate-expiry checks. Docker and Proxmox health arrive as pushed heartbeats.
 - **There is one process and no high availability.** Automated tests build every channel kind's requests and run delivery against a mock API, but they never call the real services, so confirm real delivery with *Settings → Notifications → Send test message*.
 - **Saves that span several YAML files are not transactional.** If a resulting configuration is invalid, Vesper keeps running the last valid one and shows the error in Settings.
-- **Back up `/data` with SQLite's `.backup`, or stop Vesper first.** Copying a live `vesper.db` can miss data that is still in the WAL file.
+- **Back up `/data` with SQLite's `.backup`, or stop Vesper first.** Copying a live `vesper-native.db` can miss data that is still in the WAL file.
 - **The image is linux/amd64 only.**
 
 ## Documentation
@@ -253,35 +256,42 @@ Vesper is single-tenant. The deployment boundary is the security model; [docs/se
 | --- | --- |
 | [Installation](docs/installation.md) | Adding Vesper to an existing stack, storage, proxy, notifications, updates, troubleshooting |
 | [Security](docs/security.md) | Trust boundaries, the proxy contract, optional auth examples, secrets, outbound policy |
-| [Configuration reference](crates/core/CONFIGURATION.md) | File layouts, YAML subset, validation rules, how UI saves edit files |
-| [Architecture](docs/architecture.md) | Crates and their interfaces, the HTTP API and UI contract |
+| [Configuration reference](docs/configuration.md) | File layouts, YAML subset, validation rules, how UI saves edit files |
+| [Architecture](docs/architecture.md) | Blood daemon, desktop and Wasm responsibilities, the HTTP API and UI contract |
+| [Upgrade and rollback](native/MIGRATION.md) | Offline conversion of Rust history, recipient mapping and rollback limits |
 | [Docker label discovery](docs/discovery.md) | Optional services from container labels, setup, the socket proxy, security |
 | [Examples](examples) | A multi-machine inventory, invalid layouts, producers, systemd units, the watchdog |
 
 ## Development
 
-Run the server from source against the example inventory, read-only:
+Build `native/native` using the [Linux toolchain instructions](native/README.md#build-on-linux-x86-64), then run the server from the repository root against the example inventory, read-only. The Wasm build needs Blood 0.0.28 and `wasm-ld`; npm is only needed for browser-test dependencies, not the dashboard build.
 
 ```sh
-npm --prefix web ci && npm --prefix web run build
+./wasm/build.sh
 mkdir -p /tmp/vesper-dev/data /tmp/vesper-dev/secrets
 VESPER_DEV_MODE=true VESPER_LISTEN=127.0.0.1:8080 \
 VESPER_CONFIG_DIR=$PWD/examples/config VESPER_CONFIG_READ_ONLY=true \
 VESPER_DATA_DIR=/tmp/vesper-dev/data VESPER_SECRETS_DIR=/tmp/vesper-dev/secrets \
-VESPER_STATIC_DIR=$PWD/web/dist \
-  cargo run --bin vesper -- serve
+VESPER_STATIC_DIR=$PWD/wasm/dist \
+  native/native serve
 ```
 
 Open `http://127.0.0.1:8080`. The example targets are `192.168.x` addresses and secret files you don't have, so expect its checks to fail with explanations until you point them at your own targets.
 
-Before you send a change, run:
+Before you send a change, run the Blood checks and release tests in `native/` and `wasm/`, then the dashboard tests from the repository root:
 
-- `cargo fmt --all --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- `npm --prefix web test`
+```sh
+(cd native && blood check --all-errors && blood test --release)
+(cd wasm && blood check --all-errors && blood test --release)
+./wasm/build.sh
+npm ci --prefix wasm
+node --test wasm/render.test.mjs
+node wasm/benchmark.mjs
+python3 scripts/test_e2e.py native/native
+python3 native/migration_smoke.py
+```
 
-The probe tests need a non-loopback LAN address. [CI](.github/workflows/ci.yml) puts one on a `dummy0` interface and passes it as `VESPER_TEST_LAN_IPV4`. CI also runs the end-to-end script, shellcheck and a container smoke test, `deploy/smoke-test.sh`. Only successful pushes to `main` here publish to GHCR. The [publisher](.github/workflows/publish-image.yml) smoke-tests the exact image first. No workflow deploys anything.
+The end-to-end tests need a private, non-loopback LAN address; set `VESPER_TEST_LAN_IPV4` to select it. The root `Dockerfile` builds the Blood runtime and retains `tests` and `migration` targets; see [container commands](native/README.md#build-the-linux-amd64-containers). [CI](.github/workflows/ci.yml) also runs the native smoke suites, browser tests, shellcheck and `deploy/smoke-test.sh`. Only successful pushes to `main` here publish to GHCR. The [publisher](.github/workflows/publish-image.yml) smoke-tests the exact image first. No workflow deploys anything.
 
 ## License
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the built server, scheduler, SQLite and real HTTP sockets without live services.
 
-Run: python3 scripts/test_e2e.py [target/debug/vesper]
+Run: python3 scripts/test_e2e.py [native/native]
 All data is disposable. Telegram transport is covered separately by engine tests;
 this suite does not send notifications or change a homelab.
 """
@@ -47,7 +47,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/vesper").resolve()
+    binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "native/native").resolve()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery:
         # UDP connect selects an interface; it sends no packet.
         discovery.connect(("192.0.2.1", 9))

@@ -1,7 +1,6 @@
 """Run from the repository root after building native/native. No production data."""
 import hashlib
 import json
-import re
 import socket
 import sqlite3
 import subprocess
@@ -15,9 +14,7 @@ from threading import Thread
 
 
 HERE = Path(__file__).resolve().parent
-STORE = (HERE.parent / 'crates/engine/src/store.rs').read_text()
-DDL = re.findall(r'"(BEGIN;\s+CREATE TABLE IF NOT EXISTS .*?COMMIT;)"', STORE, re.S)
-assert len(DDL) == 2
+DDL = [(HERE / f'legacy-v{version}.sql').read_text() for version in (1, 2)]
 AT = '2025-01-01T00:00:00.123Z'
 SEC = 1735689600
 

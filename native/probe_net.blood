@@ -1,6 +1,6 @@
 namespace native
 
-// Blood 0.0.19's single-hop ClientFetch dials only IPv4, even though its HTTP
+// Blood 0.0.28's single-hop ClientFetch dials only IPv4, even though its HTTP
 // and TLS parsers support IPv6. Give it one opaque 0/8 slot per approved peer.
 // Only this hop can interpret the slots; none are passed to the OS or used for
 // Host, SNI or certificate verification. Preserve the resolver's fallback order.
@@ -17,7 +17,7 @@ priv fn pinned_http(request: http.ClientRequest, url: http.Url, ips: Vec<str>, e
         slots.push(slot.text())
         pins.push((std.sys.SocketAddr.v4(slot, url.port), peer))
     }
-    provide { ProbeNet(pins), ProbeLookup(url.host, slots),
+    provide { ProbeNet(pins), ProbeLookup(url.host, slots), tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } { try http.Client.execute(request) }
 }

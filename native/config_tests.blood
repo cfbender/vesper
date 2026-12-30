@@ -9,7 +9,7 @@ priv fn rejects_config(source: str, local: bool) -> bool needs { OpenSSL } {
     parsed is .None
 }
 
-test "minimal HTTP check uses Rust defaults and ID display names" {
+test "minimal HTTP check uses policy defaults and ID display names" {
     provide { OpenSSL } {
         let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
         assert checks.len() == 1

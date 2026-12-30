@@ -1,6 +1,5 @@
 namespace native
 
-// Generated from the Vesper notification catalog in crates/server/src/api.rs.
 priv fn provider_catalog() -> str {
     let out = "{\"kinds\":["
     out.push("{\"docs\":\"https://developer.360messenger.com/\",\"fields\":[{\"choices\":null,\"default\":null,\"example\":null,\"help\":\"API key from the 360messenger dashboard.\",\"key\":\"auth_token\",\"kind\":\"text\",\"required\":true,\"secret\":true},{\"choices\":[\"phone\",\"group\"],\"default\":\"phone\",\"example\":null,\"help\":\"Whether recipients are WhatsApp phone numbers or group IDs.\",\"key\":\"recipient_type\",\"kind\":\"choice\",\"required\":false,\"secret\":false},{\"choices\":null,\"default\":null,\"example\":\"447488888888\",\"help\":\"Phone numbers with country code and no `+`, or WhatsApp group IDs.\",\"key\":\"recipients\",\"kind\":\"list\",\"required\":true,\"secret\":false}],\"kind\":\"360messenger\",\"name\":\"360messenger\",\"per_incident\":false}")

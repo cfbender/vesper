@@ -1,55 +1,71 @@
-# Vesper v1 contracts
+# Vesper architecture and contracts
 
-Vesper is one Rust/Axum process serving a bundled React/TypeScript application. SQLite stores operational history, incidents, acknowledgement, silences, audit events and notification delivery state. YAML is the only configuration authority. There are no built-in accounts or sessions. External authentication is optional and recommended; when enabled it must protect every dashboard and management route. Without it, every client that can reach Vesper through the trusted reverse proxy has full administrator access. Startup and Settings warn about this boundary; HTTPS, trusted peers, CSRF and heartbeat tokens remain enforced.
+Vesper is one Blood daemon serving a Blood WebAssembly dashboard, with an optional Blood desktop client. Rust and React are no longer part of the runtime or build. SQLite stores operational history, incidents, acknowledgements, silences, audit events and notification delivery state. YAML is the only configuration authority.
 
-## Crates and ownership
+> [!WARNING]
+> The Blood store is not compatible with the former Rust store. `serve` opens `vesper-native.db` and refuses a fresh start alongside `vesper.db`. Upgrades require the [offline migration and rollback procedure](../native/MIGRATION.md); renaming the old database is not conversion.
 
-`vesper-core` owns models, YAML assembly, validation, source provenance, safe atomic edits and secret resolution. `vesper-probe` executes bounded HTTP and TCP checks with network-policy enforcement. `vesper-notify` is the pure notification catalog: each channel kind's settings and how a message becomes HTTP or SMTP requests. `vesper-engine` owns scheduling, state transitions, persistence and notification delivery under the network policy. `vesper-server` owns HTTP APIs, CSRF/origin protection, uploads and static files. `vesper-discover` owns opt-in Docker label discovery, which `vesper serve` runs as a background task when `VESPER_DISCOVER_DOCKER` is set (and `vesper discover` runs once); it writes generated service files through `config::edit_files`, never through the engine; see [discovery.md](discovery.md). `web` owns the React interface. Public models live in `crates/core/src/model.rs`.
+## Source ownership
 
-Machine, service and check IDs are path segments restricted to ASCII letters, digits, hyphens and underscores. Full service IDs are `machine/service`; full check IDs are `machine/service/check`. Sorting uses these stable IDs, not current health. Dates in APIs are RFC3339 UTC; the browser displays local time. Secret values never enter API responses or configuration exports.
+- `native/main.blood` selects CLI commands. `serve.blood` configures the management listener, data paths and optional discovery loop. The locally built executable is `native/native`; the container installs it as `vesper`.
+- `native/config.blood`, `loader.blood`, `editor*.blood` and `secrets.blood` assemble and validate YAML, track provenance and revisions, apply safe edits and resolve secret references. See the [configuration reference](configuration.md).
+- `native/probes.blood`, `probe_net.blood` and `resolver.blood` run bounded HTTP(S) and TCP checks under the network policy. `push.blood` handles authenticated heartbeats.
+- `native/engine.blood`, `daemon.blood`, `incidents.blood`, `store.blood` and `stats.blood` own scheduling, state transitions, persistence and reports. Writes are serialized; network work does not hold the application's state lock. Due checks within a service run in order; `network.max_concurrent` bounds concurrently running services.
+- `native/notify*.blood`, `providers_*.blood`, `delivery*.blood` and `smtp.blood` describe providers, build requests and track per-destination delivery state. Small C adapters supply system OpenSSL, image codecs and address resolution.
+- `native/management.blood`, `web_*.blood`, `proxy.blood` and `icons*.blood` implement the web API, browser protections, uploads and static assets. `discover*.blood` owns optional [Docker discovery](discovery.md), writing ordinary YAML rather than database overrides.
+- `native/client.blood` and the desktop UI modules consume the loopback-only `/native/v1` API. Those routes are disabled in proxy mode. See [native operation](../native/README.md).
+- `wasm/*.blood` owns web routes, rendering, statistics, settings and editor state. `wasm/host.js`, `bridge.js` and `editor.js` adapt browser events, DOM updates and HTTP effects. No React runtime or TypeScript build is involved.
 
-## Core library interface
+## Build and static assets
 
-Implement `config::load(root: &Path) -> anyhow::Result<LoadedConfig>`, with `LoadedConfig { config: Config, revision: String, sources: BTreeMap<String, String>, writable: bool }`. Sources map logical paths such as `machines/jelly/services/media` to owning root-relative YAML file paths. Directory `_index.yaml` fields and child filename-derived keys cannot collide. Reject duplicate YAML keys, symlinks, path escapes, excessive depth/size, duplicate definitions, file/directory and inline/sibling collisions. Validate before returning. No generic deep merge.
+`wasm/build.sh` compiles and packages the complete dashboard into `wasm/dist`, including local styles, icons and the Wasm module. It does not require npm. `npm ci --prefix wasm` installs browser-test dependencies only. See the [dashboard guide](../wasm/README.md) for tests and benchmarks.
 
-Implement `config::validate(&Config) -> Result<()>`, `config::save_service(root, expected_revision, machine_id, service_id, service: &Service) -> Result<LoadedConfig>` and `config::export_service(&Service) -> Result<String>`. Saving edits the owning file while preserving unrelated values and checks split into child files; if a split layout cannot be safely edited, return an explicit export-only error rather than flattening or losing data. Revision mismatch must reject the edit. New services in directory-backed collections get a new file; support adding a machine via a separate `save_machine(root, expected_revision, machine_id, machine: &Machine)` function. Error text must not expose secret content. Implement `secrets::resolve(&SecretRef, secrets_root: &Path) -> Result<String>` with root confinement and bounded files; references serialize as `{env: NAME}` or `{file: filename}`. Never resolve secrets into exported Config.
+The root `Dockerfile` is the Blood build formerly kept under `native/`. Its default runtime includes the native executable, shared libraries and dashboard. It retains a `tests` target for the daemon/integration suites and a separate Python-only `migration` target for offline conversion. The source-tree default for `VESPER_STATIC_DIR` is `wasm/dist`; the container sets its own packaged asset path.
 
-## Probe library interface
+## Configuration and monitoring
 
-Implement `pub async fn run(check: &Check, defaults: &CheckDefaults, network: &NetworkPolicy, secrets_root: &Path) -> ProbeResult`. HTTP(S), HTTP expected status/body substring, TCP connect and push heartbeat are v1's useful check inventory. Push cannot be actively run and returns a clear error. Docker/Proxmox health is provided by pushed health with scoped producer credentials, not a Docker socket or shell executor.
+Machine, service and check IDs are stable path segments containing ASCII letters, digits, hyphens and underscores. Full service IDs are `machine/service`; check IDs are `machine/service/check`. API dates are RFC3339 UTC; the browser displays local time. Secrets remain references in API responses and exports.
 
-The file-controlled `allowed_cidrs` list is deny-by-default. Resolve and validate actual destination addresses, then connect to the validated address (including each redirect); deny cloud metadata and loopback/link-local, IPv4-mapped IPv6 bypasses, multicast and unspecified addresses. No ambient HTTP proxy. HTTP redirects default off and never forward secrets across origins. Keep TLS verification on, support configured private CA. Bound total time, response bytes, concurrency in caller, and sanitize error messages. URL userinfo is forbidden. Secret header values are references.
+The loader rejects duplicate keys, symlinked children, path escapes and inline/child collisions, with bounded size and depth. Editor saves require the current revision, preserve unrelated YAML and reject unsafe or comment-dropping changes. Each file replacement is atomic; a save spanning files is not transactional. Invalid reloads leave the last valid configuration running.
 
-## Engine library interface
+Active defaults are a 30-second interval, 5-second timeout, three failures to Down and two passes to recover. Checks do not overlap. One service incident aggregates its checks; enabled checks must be fresh and healthy to recover. A missed push cadence plus grace opens an incident without fabricating a sample. Restarts preserve confirmed incidents and delivery state but restart consecutive threshold counts and scheduling. Pause stops checks; acknowledgement records awareness; silences and maintenance suppress notifications, not execution. Dependency correlation groups alerts, not proven root causes.
 
-Implement `Engine::open(db_path: &Path, loaded: LoadedConfig, secrets_root: PathBuf) -> Result<Self>`, `snapshot(&self) -> Result<Snapshot>`, `replace_config(&mut self, loaded: LoadedConfig) -> Result<()>`, `set_config_error(&mut self, Option<String>)`, `acknowledge(&mut self, incident_id: i64, acknowledged: bool) -> Result<()>`, `silence(&mut self, service_id: &str, until: Option<DateTime<Utc>>) -> Result<()>`, `heartbeat(&mut self, check_id: &str, healthy: bool) -> Result<()>`, and `recheck(&mut self, service_id: &str) -> Result<()>`. Engine is held in `Arc<tokio::sync::Mutex<Engine>>`; `pub async fn run(engine: Arc<Mutex<Engine>>)` starts the scheduler and notification worker without holding the lock during network IO. `pub async fn test_channel(engine: Arc<Mutex<Engine>>, channel_id: &str) -> Result<String>` sends an explicit user-requested test on one channel. The server validates heartbeat tokens before calling heartbeat. Server polls configuration root every few seconds, reloads only changed revisions, and preserves last valid configuration on errors. Engine exposes safe `config() -> &Config` for server token lookup and policy-controlled draft checks.
+Per check, the store retains 500 raw samples, 400 days of hourly rollups and 200 state changes. Notifications have independent durable state per destination, including retries, rate limits and rejections. Recoveries go only to recipients that received the outage. API acceptance is not a read receipt, and ambiguous network failures can duplicate delivery.
 
-Active defaults: every 30s, 5s timeout, 3 consecutive failures to Down, 2 passes to recover. Suspect begins with first failure; Recovering begins with first pass after Down; failed recovery resets passes and never opens another incident. No overlapping runs. One service incident aggregates checks; all enabled checks must be fresh and healthy to recover. Push: one missed expected cadence plus grace deadline opens an incident, one healthy heartbeat recovers; ticks must not add failed samples. Restart/execution gaps are unknown/stale, never fictional failures. Preserve incidents and delivery state on restart. Pause stops checks and is not healthy. Acknowledge is awareness only. Silences and configured maintenance suppress notifications, not execution. After suppression expires, notify still-open problems and recoveries only for recipients who received the outage; entirely suppressed resolved incidents stay history-only. Explicit `depends_on` service IDs group notifications on confirmed dependency failure; child checks keep running, and get rechecked on parent recovery. Correlation is not proven root cause.
+Probes resolve and check actual destination addresses before connecting, including redirects. The allowlist is deny-by-default; loopback, link-local and cloud metadata remain blocked in deployment mode. TLS verification stays on, with optional private CA trust. Notification providers may reach public addresses; private destinations require the allowlist. See the full [security contract](security.md).
 
-Notifications are outbound-only, with independent delivery state per channel destination. Durable retries respect retry_after, expose permission/auth errors, and send current summaries instead of obsolete bursts. Once per incident outage/recovery, reminders opt-in. Safe bounded messages contain names, timestamp/duration and a dashboard link, never probe response contents or secrets. The link follows the deployment's optional authentication policy. API acceptance is not a read receipt; network ambiguity can duplicate sends.
+## HTTP API
 
-## HTTP API and UI contract
+There are no built-in accounts or sessions. Without external authentication, every client admitted through the trusted reverse proxy is an administrator. HTTPS, trusted peers and Origin/CSRF checks remain required; CSRF is not authentication. Protect every management route and static asset at the proxy. `/healthz` reports liveness without inventory. Only the exact POST heartbeat route may bypass interactive proxy authentication.
 
-All JSON errors are `{ "error": "safe explanation" }`. API success responses use JSON. `GET /api/snapshot` returns `Snapshot` above. `GET /api/config` returns `{revision, writable, read_only_reason, defaults, machines, sources, notification_channels, network}` where machines contain raw configurations with secret references, not values; network policy is read-only and not editable by the service editor. `GET /api/csrf` returns `{token}`. Every management mutation requires `X-Vesper-CSRF` and exact allowed Origin; non-browser CLI clients explicitly set Origin. No permissive CORS. Optional external authentication protects these endpoints; CSRF alone is not authentication.
+Principal web endpoints:
 
-- `POST /api/config/reload` activates valid files, otherwise retains last valid.
-- `PUT /api/services/:machine/:service` body `{revision, service: Service}` saves YAML.
-- `PUT /api/machines/:machine` body `{revision, machine: Machine}` saves YAML.
-- `POST /api/draft/test` body `{checks: {id: Check}}` returns `{results: {id: ProbeResult}}`. Enforces saved file-controlled network policy; never incident processing or notifications.
-- `GET /api/checks/:machine/:service/:check/stats` returns `CheckStats`: `windows` (passes, failures and passing-sample latency avg/min/max for the last hour from raw samples, then 24 hours, 7, 30 and 365 days summed from whole UTC hours), `hours` (hourly rollups for the last 30 days) and `events` (the check's state changes, newest first). Push checks report no latency. SQLite keeps the latest 500 raw samples, 400 days of hourly rollups and 200 state changes per check.
-- `POST /api/services/:machine/:service/recheck` queues active checks.
-- `POST /api/services/:machine/:service/silence` body `{until: RFC3339 | null}`.
-- `POST /api/incidents/:id/acknowledge` body `{acknowledged: boolean}`.
-- `GET /api/notifications/kinds` returns the channel kind catalog `{kinds}`.
-- `POST /api/notifications/<channel>/test` returns `{message}`.
-- `GET /api/icons` returns `{icons: [{id, name, url}]}`; `POST /api/icons` accepts a multipart `file` upload and returns `{id, url}`. Only bounded raster images or safely rasterized SVG are served; uploaded icons use `upload:<filename>` IDs. Bundled icons use catalog IDs. No runtime CDN.
-- `POST /api/heartbeat/:machine/:service/:check` with `Authorization: Bearer <per-check token>` and JSON `{healthy: boolean}`. This exact path alone may bypass interactive proxy auth. No secret in URL, no inventory access, no CSRF for heartbeat. Invalid tokens reveal no check metadata.
-- `GET /healthz` is liveness only; contains no inventory or credentials.
+- `GET /api/snapshot`: inventory, live readings, incidents and delivery summaries.
+- `GET /api/config`: configuration, revision, provenance and writability, with secret references rather than values.
+- `GET /api/csrf`: process-local CSRF token. Management mutations require `X-Vesper-CSRF` and the exact configured Origin.
+- `POST /api/config/reload`: reload valid YAML while retaining the last valid configuration on error.
+- `PUT /api/services/:machine/:service` and `PUT /api/machines/:machine`: revision-checked YAML saves.
+- `POST /api/draft/test`: policy-controlled draft probes without changing incident history.
+- `GET /api/checks/:machine/:service/:check/stats`: uptime windows, hourly latency and state changes. Push checks have no latency.
+- `POST /api/services/:machine/:service/recheck`, `POST /api/services/:machine/:service/silence` and `POST /api/incidents/:id/acknowledge`: queued monitoring actions.
+- `GET /api/notifications/kinds` and `POST /api/notifications/:channel/test`: provider schemas and explicit real test delivery.
+- `GET /api/icons` and `POST /api/icons`: local catalog and bounded PNG/JPEG/WebP uploads, re-encoded as PNG. User SVG is rejected.
+- `POST /api/heartbeat/:machine/:service/:check`: per-check bearer authentication and JSON `{healthy: boolean}`. Tokens never belong in URLs. Invalid tokens and unknown checks reveal no inventory. Success follows the SQLite commit; retry a 503.
 
-UI routes: `/`, `/machines/:machine`, `/services/:machine/:service`, `/services/new`, `/services/:machine/:service/edit`, `/incidents`, `/incidents/:id`, `/settings`. Poll the snapshot without replacing form state. A browser disconnect makes the displayed snapshot stale, not endpoint Down. No simulation fallback in the production UI.
+## Web navigation and editor
 
-## Visual and editor requirements
+The sole dashboard is served at `/`. The existing host reads `location.hash` and listens for `hashchange`; routes are **hash routes**, not server-side pages:
 
-Liquid glass claret: base `oklch(16.36% .0318 349.63)`, text `oklch(87.16% .0197 72.55)`, primary `oklch(61.28% .1407 4.1)`, sage success, amber warning, distinct coral failure. Incidents above inventory. Every service visible with local icon, name and dot; machine cards side by side desktop and stacked mobile, always TWO service columns on mobile. Service and machine drilldowns are full pages. History, latest evidence, policy, freshness and source paths must be useful. Touch targets 44px, keyboard focus, reduced motion/transparency, no hover-only functions.
+- `/#/` (overview)
+- `/#/machines/:machine`
+- `/#/services/:machine/:service`
+- `/#/services/new` (optionally `?machine=:machine` inside the hash)
+- `/#/services/:machine/:service/edit`
+- `/#/incidents`, `/#/incidents/:id` (list filters use `?filter=all` or `?filter=resolved` inside the hash)
+- `/#/settings`
 
-Full-page service editor covers identity, machine (including create), icon catalog/upload, multiple HTTP/TCP/push checks, inherited policies, notifications, draft testing, source path and monitored/paused save. Editing does not change execution until save. Failed draft tests don't block saving. Read-only configuration hides the editor and its entry points; there is no hidden database override. Show concurrent-write conflicts and warn about unsaved edits. Never render monitored bodies as HTML.
+`/wasm/` remains a compatibility entry point to this same application, with the same hash routes and API. It is not a second UI. Preserve the daemon's Wasm-compatible Content Security Policy at the proxy.
+
+Polling preserves open drafts, focus and form values. A disconnect keeps the last snapshot visible but disables monitoring actions; it does not mark endpoints Down. Chart selections survive navigation. Wasm owns drafts, validation, probe results and revision handling; JavaScript executes browser requests, uploads, clipboard writes and downloads. Conflicts require comparing the latest service and keeping or discarding edits. Creating a machine and its first service is two writes; a failed second write leaves the machine available for retry.
+
+Read-only configuration hides editor entry points rather than creating database overrides. Monitored bodies are never rendered as HTML. Local assets, keyboard focus, touch targets, reduced motion and narrow-screen overflow are covered by the dashboard tests.

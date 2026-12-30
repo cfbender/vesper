@@ -1,6 +1,9 @@
 # Add Vesper to your stack
 
-Vesper is one container with a web UI, YAML configuration and SQLite storage. Add it to your existing Compose stack and reverse proxy; use your own paths, volumes and network names. No repository checkout, Rust or Node installation is needed.
+Vesper is one Blood container with a Blood WebAssembly UI, YAML configuration and SQLite storage. Add it to your existing Compose stack and reverse proxy; use your own paths, volumes and network names. No repository checkout, Blood or Node installation is needed.
+
+> [!WARNING]
+> **Existing Rust deployments must migrate offline before upgrading the image.** The current image replaces Rust and React with Blood and uses `/data/vesper-native.db`, not `/data/vesper.db`. Stop the old server, retain its image digest and original database, and follow the [migration and rollback guide](../native/MIGRATION.md). Do not rename the database or run both servers against the same data. The ordinary update commands below are for installations already on Blood.
 
 **Authentication is optional. Without it, anyone who can reach Vesper has full administrator access.** Restrict access to your trusted network or use your proxy's authentication. Vesper still requires an HTTPS origin and a trusted reverse proxy.
 
@@ -44,7 +47,7 @@ Host paths are entirely up to you; bind mounts, named volumes and your existing 
 | Mount | Purpose | Required access for the container user |
 | --- | --- | --- |
 | `/config` | Authoritative YAML, including UI edits | Read/write, or read-only as below |
-| `/data` | SQLite history, incidents, delivery state and uploaded icons | Read/write; persistent, local storage |
+| `/data` | `vesper-native.db` history, incidents, delivery state and uploaded icons | Read/write; persistent, local storage |
 | `/run/secrets` | Optional credential files and private CA bundles | Read-only; mount only what Vesper needs |
 
 The image runs as UID:GID `10001:10001` by default. Any other non-root UID:GID works too: set it with `user:`, or with `VESPER_UID` and `VESPER_GID` in `.env` for the [reference Compose file](../deploy/compose.yaml). For example, use `1000:1000` to keep the host files owned by your own account. Vesper doesn't need the user to exist in the image, so no PUID/PGID variables, entrypoint chown or permissions container is involved.
@@ -56,7 +59,7 @@ For Git-managed or read-only configuration, mount `/config:ro` and set `VESPER_C
 ### Proxy and network
 
 - Set `VESPER_PUBLIC_URL` to the exact external HTTPS origin, including a nonstandard port if used, with no URL path.
-- Set `VESPER_TRUSTED_PROXIES` to the proxy's **immediate TCP peer address**, not client IPs or forwarding headers. Prefer stable `/32` or `/128` addresses. Trust a whole subnet only if it contains exclusively trusted proxies and Vesper; every trusted peer has administrator access. Don't allowlist an entire shared application network.
+- Set `VESPER_TRUSTED_PROXIES` to the proxy's **immediate TCP peer IPv4 address**, not client IPs or forwarding headers. Prefer stable `/32` addresses; the Blood management listener accepts IPv4 CIDRs. Trust a whole subnet only if it contains exclusively trusted proxies and Vesper; every trusted peer has administrator access. Don't allowlist an entire shared application network.
 - Give Vesper outbound access to the targets you monitor and, if used, your notification services. An internal-only Docker network needs an additional egress network. The probe allowlist below is separate from proxy trust.
 - Authentication is your choice: reuse your existing middleware, use proxy BasicAuth, or leave it off. Keep `VESPER_DEV_MODE` off in deployments. See [security and optional auth examples](security.md#optional-authentication-examples) for details.
 
@@ -84,7 +87,7 @@ HTTP checks expect status 200 by default; TCP and push checks are also supported
 
 `network.allowed_cidrs` must cover the actual resolved destination addresses, including container networks when using container DNS names. Loopback, link-local and cloud metadata addresses are always denied; use a LAN/container address rather than `localhost`. For private TLS certificates, mount a CA bundle in `/run/secrets` and set `network.private_ca_file` to its filename. TLS verification stays enabled.
 
-Start with one file or split machines, services and checks into directories later. See the [configuration reference](../crates/core/CONFIGURATION.md) and [multi-machine examples](../examples/config) for layouts, secret references and additional checks. Invalid reloads keep the last valid configuration active.
+Start with one file or split machines, services and checks into directories later. See the [configuration reference](configuration.md) and [multi-machine examples](../examples/config) for layouts, secret references and additional checks. Invalid reloads keep the last valid configuration active.
 
 ## Start and check
 
@@ -100,6 +103,8 @@ docker compose logs --tail 50 vesper
 If validation fails, fix the reported configuration error before starting or updating the service.
 
 Open the configured HTTPS URL. Confirm the inventory appears, Settings shows valid configuration, and active checks have recent results after about a minute. Push checks need a heartbeat first. A healthy container means the server is alive, not that every check or notification is working.
+
+The dashboard is served at `/` with hash routes such as `/#/services/home/jellyfin` and `/#/settings`. `/wasm/` remains a compatibility entry point to the same dashboard. Do not configure separate React and Wasm backends. Preserve the server's Content Security Policy so the browser can compile the same-origin Wasm module.
 
 Check your intended access boundary too: excluded clients must not reach management routes; if authentication is enabled, logged-out requests to both the dashboard and `/api/snapshot` must be denied or redirected. [Security](security.md#reverse-proxy-and-authentication-contract) covers the full proxy contract.
 
@@ -125,9 +130,9 @@ If your proxy authenticates users, bypass interactive auth **only for that exact
 
 ## Updates and backups
 
-Back up your YAML, persistent data, deployment settings and secrets (encrypted). For consistent SQLite backups, stop Vesper while copying `/data`, or use SQLite's online `.backup`; never copy just `vesper.db` while it is running because committed data may still be in its WAL file.
+Back up your YAML, persistent data, deployment settings and secrets (encrypted). For consistent SQLite backups, stop Vesper while copying `/data`, or use SQLite's online `.backup`; never copy just `vesper-native.db` while it is running because committed data may still be in its WAL file.
 
-To update, select a published GHCR tag/digest, keep the previous digest and a pre-upgrade backup, then repeat the pull, validate and start commands above. For rollback, restore the previous image and, if the database format changed, its matching backup. Recheck inventory, recent results and notifications. If replacing another monitor, keep it running until you're satisfied with Vesper's coverage.
+For a Blood-to-Blood update, select a published GHCR tag/digest, keep the previous digest and a pre-upgrade backup, then repeat the pull, validate and start commands above. For rollback, restore the previous image and, if the database format changed, its matching backup. Recheck inventory, recent results and notifications. Rust-to-Blood upgrades instead require the [offline converter](../native/MIGRATION.md); post-cutover changes do not flow back to Rust. If comparing against another monitor, use isolated data and disable duplicate notifications until you're satisfied with coverage.
 
 ## Troubleshooting
 

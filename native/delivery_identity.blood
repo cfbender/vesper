@@ -1,6 +1,6 @@
 namespace native
 
-// Mirror Provider::identity in crates/notify. A credential or formatting
+// A credential or formatting
 // change must not replay outages unless it actually changes the destination.
 priv fn recipient_key(c: NotificationChannel) -> str needs { OpenSSL } {
     let fields: Vec<str> = match c.kind {

@@ -258,12 +258,16 @@ try {
     editor?.catalogChanged();
     send('draw');
   });
+  // Preserve existing bookmarks and incident links when entering the hash router.
+  if (/^\/(machines|services|incidents|settings)(\/|$)/.test(location.pathname)) {
+    history.replaceState(null, '', `/#${location.pathname}${location.search}`);
+  }
   const navigate = () => send('navigate', { path: location.hash.slice(1) });
   window.addEventListener('hashchange', navigate);
   navigate();
   setInterval(() => { if (!document.hidden) send('tick'); }, 5000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) send('visible'); });
 } catch (error) {
-  root.textContent = 'Could not start the Blood dashboard. Reload or open Vesper at /.';
+  root.textContent = 'Could not start Vesper. Check that WebAssembly is enabled and reload.';
   console.error(error);
 }

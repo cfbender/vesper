@@ -248,7 +248,7 @@ priv fn finish_response(store: std.sync.Shared<std.sync.Mutex<str>>, req: http.W
         }
         answer = http.Response.json(answer.status, EditorError { error })
     }
-    let scripts = if path == "/wasm/" { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
+    let scripts = if answer.content_type.starts_with("text/html") { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
     let safe = answer.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "${scripts}default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     .Reply(move safe)

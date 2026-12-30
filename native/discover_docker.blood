@@ -47,7 +47,8 @@ priv fn docker_decode(body: str) -> Vec<DockerContainer> fails { std.json.Bad, I
         }
         if name.starts_with("/") { name = name[1..name.len()].clone() }
         let labels = Map.new<str, str>()
-        if item.opt_field("Labels")? is .Some(map) {
+        if item.opt_field("Labels")? is .Some(fields) {
+            let map = fields
             while map.next_field()? is .Some(entry) {
                 let key = entry.key_str()?
                 if labels.contains(key) { fail InvalidConfig {} }

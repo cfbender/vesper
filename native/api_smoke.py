@@ -32,7 +32,7 @@ machines:
 ''')
     db = root / 'daemon.db'
     env = dict(os.environ, TEST_BEAT=token, VESPER_CONFIG_READ_ONLY='false', VESPER_DATA_DIR=str(root),
-               VESPER_STATIC_DIR='../web/dist', VESPER_LISTEN=f'127.0.0.1:{port}')
+               VESPER_STATIC_DIR='../wasm/dist', VESPER_LISTEN=f'127.0.0.1:{port}')
     daemon = subprocess.Popen(['./native', 'daemon', config, db, str(port), '--local'], env=env)
 
     def request(path, method='GET', body=None, status=200, **headers):

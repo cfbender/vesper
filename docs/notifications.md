@@ -44,7 +44,7 @@ The older top-level `telegram:` block still works and acts as one channel with I
 
 ## Channel kinds
 
-The list below is generated from the catalog in `crates/notify` (`VESPER_UPDATE_DOCS=1 cargo test -p vesper-notify` rewrites it). Settings without *required* are optional.
+The list below documents the Blood provider catalog in `native/provider_catalog.blood`, with request implementations in `native/providers_*.blood`. The daemon exposes the same catalog at `GET /api/notifications/kinds`; Settings loads it when you expand Channel kinds. Settings without *required* are optional. Provider request tests run with `blood test --release` in `native/`; they use fixtures, not live accounts.
 
 <!-- catalog:start -->
 

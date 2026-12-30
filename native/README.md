@@ -1,8 +1,11 @@
 # Vesper in Blood
 
-This Linux implementation runs alongside Rust. The Blood daemon monitors your fleet and owns incident state. Use the Blood `ui` desktop client, the existing web dashboard, or both. The daemon and desktop do not require the Rust server, Node or a browser. The optional web dashboard uses the repository's existing React build. A small C adapter links system image codecs for icon uploads.
+The Blood daemon is Vesper's server and owns monitoring and incident state. Use the Blood desktop client, the Blood WebAssembly dashboard, or both. The daemon and desktop do not require Node or a browser. The web dashboard builds with Blood, not React. Small C adapters provide system image codecs, OpenSSL and address resolution.
 
-**Rust remains the published server.** The native daemon uses system OpenSSL 3 for outbound TLS, SHA-256, provider HMAC signatures and token comparisons. [Blood 0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19) is pre-alpha and its ownership checker has known gaps. Test your configuration and notification destinations in isolation before cutover. CI uses local fixtures, not live provider accounts.
+> [!WARNING]
+> **Rust installations require an offline database conversion before upgrading.** The published image now runs Blood; it does not open or migrate `vesper.db` automatically. Keep the old image and original database for rollback and follow [MIGRATION.md](MIGRATION.md). Never rename a Rust database to `vesper-native.db` or pass it to `daemon` or `check`.
+
+The native daemon uses system OpenSSL 3 for outbound TLS, SHA-256, provider HMAC signatures and token comparisons. [Blood 0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) is pre-alpha and its ownership checker has known gaps. Test your configuration and notification destinations in isolation before cutover. CI uses local fixtures, not live provider accounts.
 
 Use a separate database and trusted configuration. `serve` uses `vesper-native.db` and refuses a fresh start alongside `vesper.db`. Follow the [offline migration and rollback guide](MIGRATION.md) to import Rust history. Never pass a Rust database to the explicit `daemon` or `check` commands. Copy the YAML before trying edits and remove real notification channels to avoid duplicate alerts.
 
@@ -11,14 +14,14 @@ Use a separate database and trusted configuration. `serve` uses `vesper-native.d
 Run from the repository root with Docker BuildKit. The default target includes the web build, the native executable and its shared libraries. Only the separate offline converter and test harness need Python.
 
 ```sh
-docker build -f native/Dockerfile --target tests -t vesper:blood-tests .
+docker build --target tests -t vesper:blood-tests .
 docker run --rm vesper:blood-tests
-docker build -f native/Dockerfile --target migration -t vesper:migrate .
-docker build -f native/Dockerfile -t vesper:blood .
-deploy/smoke-test.sh vesper:blood vesper-native.db
+docker build --target migration -t vesper:migrate .
+docker build -t vesper:blood .
+deploy/smoke-test.sh vesper:blood
 ```
 
-For an isolated trial, use a separate copy of the [Compose deployment](../deploy/compose.yaml) with `VESPER_IMAGE=vesper:blood`, fresh data and a private authenticated proxy. The same UID 10001, mounts, health check and network restrictions apply. Do not run two copies with the same Compose project, container name or proxy routes. CI tests this image separately. The root Dockerfile and published tags still build Rust.
+The root `Dockerfile`, promoted from the former native Dockerfile, builds the published Blood runtime with the Wasm dashboard. Its `tests` and `migration` targets remain available. For an isolated trial, use a separate copy of the [Compose deployment](../deploy/compose.yaml) with `VESPER_IMAGE=vesper:blood`, fresh data and a private authenticated proxy. The same UID 10001, mounts, health check and network restrictions apply. Do not run two copies with the same Compose project, container name or proxy routes.
 
 ## TLS and credentials
 
@@ -30,7 +33,7 @@ Rebuild the image with `--pull --no-cache` for Debian security updates. Before s
 
 ## Build on Linux x86-64
 
-Use [Blood v0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with the matching `std-store` beside the executable. `package.lock` pins dependencies to that release. Install Clang 19, LLD, a Vulkan driver and the [Blood UI dependencies](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/ui). On Debian 13:
+Use [Blood v0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with the matching `std-store` beside the executable. `package.lock` pins dependencies to that release. Install Clang 19, LLD, a Vulkan driver and the [Blood UI dependencies](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui). On Debian 13:
 
 ```sh
 sudo apt install clang-19 clang lld libwayland-dev libxcb1-dev libxcb-randr0-dev \
@@ -38,17 +41,12 @@ sudo apt install clang-19 clang lld libwayland-dev libxcb1-dev libxcb-randr0-dev
   libjpeg-dev libpng-dev libwebp-dev libssl-dev openssl ca-certificates
 ```
 
-Install `include/webgpu` and `lib/libwgpu_native.so` from [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `/usr/local/include` and `/usr/local/lib` respectively. If Debian's `asm` headers symlink outside `/usr/include`, Blood rejects their resolved paths. Use a dedicated include directory:
+Install `include/webgpu` and `lib/libwgpu_native.so` from [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `/usr/local/include` and `/usr/local/lib` respectively. Run `sudo ldconfig` after installation.
+
+From `native/`, build the dashboard before running the API tests:
 
 ```sh
-sudo mkdir -p /usr/local/include/blood-uapi
-sudo cp -rL /usr/include/x86_64-linux-gnu/asm /usr/local/include/blood-uapi/
-```
-
-From this directory, use the compiler wrapper for the pinned Linux UI host's `.deplibs` assembly. The default debug test linker reported a thread-local storage mismatch on this toolchain, so use release tests.
-
-```sh
-export BLOOD_CC="$PWD/linux-cc"
+../wasm/build.sh
 blood pkg fetch
 blood check
 blood test --release
@@ -61,7 +59,7 @@ python3 discover_smoke.py ./native
 python3 ../scripts/test_e2e.py ./native
 ```
 
-The Python tests use disposable fixtures and independently read SQLite. They cover blocked probes, scheduling, restarts, SMTP, webhooks, push deadlines, audit history, proxy peers, uploads, configuration changes and Docker discovery. They do not contact live providers. The last command runs the same end-to-end suite as Rust. It needs a private, non-loopback LAN address on the test host. Set `VESPER_TEST_LAN_IPV4` to select that interface if the default route uses a link-local address.
+The Python tests use disposable fixtures and independently read SQLite. They cover blocked probes, scheduling, restarts, SMTP, webhooks, push deadlines, audit history, proxy peers, uploads, configuration changes and Docker discovery. They do not contact live providers. The retained end-to-end suite runs against `native/native` and needs a private, non-loopback LAN address on the test host. Set `VESPER_TEST_LAN_IPV4` to select that interface if the default route uses a link-local address. From the repository root, also run `python3 native/migration_smoke.py` to check the offline converter.
 
 ## Keep monitoring when the window closes
 
@@ -76,7 +74,7 @@ The daemon owns the configuration, scheduler, notifications and database. It run
 
 The daemon listens only on `127.0.0.1`. **Any local process can read targets and issue commands.** Use a trusted host. For a remote daemon use an SSH tunnel with matching ports (`ssh -N -L 127.0.0.1:18769:127.0.0.1:18769 user@host`) and run the client locally. Do not expose or reverse proxy this unauthenticated API. `--local` controls which addresses may be probed, not the API listener.
 
-`GET /healthz` reports listener liveness. `GET /native/v1/snapshot` returns services, their latest readings and busy flags in configuration order. The API uses its own schema, separate from the Rust web dashboard. For example:
+`GET /healthz` reports listener liveness. `GET /native/v1/snapshot` returns services, their latest readings and busy flags in configuration order. The desktop API uses its own schema, separate from the web dashboard's `/api` endpoints. For example:
 
 ```sh
 curl http://127.0.0.1:18769/native/v1/snapshot
@@ -121,15 +119,14 @@ Defaults: 30 s interval, 5 s timeout, 90 s stale threshold, three failures to op
 
 ## Serve the management dashboard
 
-From the repository root, build the optional static assets and use a local development instance:
+From the repository root, build the static assets and use a local development instance:
 
 ```sh
-npm --prefix web ci
-npm --prefix web run build
+./wasm/build.sh
 VESPER_DEV_MODE=true VESPER_CONFIG_READ_ONLY=true native/native serve
 ```
 
-`VESPER_CONFIG_DIR`, `VESPER_DATA_DIR`, `VESPER_SECRETS_DIR` and `VESPER_STATIC_DIR` default to `./config`, `./data`, `./secrets` and `web/dist`. Use `127.0.0.1:8080` in development. `serve` enables edits unless read-only. The explicit `daemon` command defaults to read-only; set `VESPER_CONFIG_READ_ONLY=false` to enable the desktop and web editors. Changes use a revision check and activate after running jobs finish. Invalid reloads leave the last valid configuration running.
+`VESPER_CONFIG_DIR`, `VESPER_DATA_DIR`, `VESPER_SECRETS_DIR` and `VESPER_STATIC_DIR` default to `./config`, `./data`, `./secrets` and `wasm/dist`. Use `127.0.0.1:8080` in development. The sole web UI is Blood/Wasm at `/`, using hashes such as `/#/services/lab/media` and `/#/settings`; `/wasm/` is a compatibility entry point for the same dashboard. See [dashboard builds and browser tests](../wasm/README.md). `serve` enables edits unless read-only. The explicit `daemon` command defaults to read-only; set `VESPER_CONFIG_READ_ONLY=false` to enable the desktop and web editors. Changes use a revision check and activate after running jobs finish. Invalid reloads leave the last valid configuration running.
 
 Select **Edit** on a service or **Overview → New service** in the writable desktop client. A new machine/service ID creates both if necessary. New services start paused. **Edit machine** changes site and host service without replacing checks. **Choose icon** searches the daemon's catalog or uploads a local PNG, JPEG or WebP. Uploads persist even if you discard the service draft.
 

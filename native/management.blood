@@ -97,7 +97,7 @@ priv fn manage(mut api: Api, path: str, req: http.WireRequest, rx: [u8]) -> http
 
 priv fn static_asset(path: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
     let page = path == "/" || path == "/settings" || path == "/incidents" || path.starts_with("/incidents/") || path.starts_with("/services/") || path.starts_with("/machines/")
-    let file = if page { "/index.html" } else if path == "/wasm/" { "/assets/wasm/index.html" } else { path.clone() }
+    let file = if page || path == "/wasm/" { "/index.html" } else { path.clone() }
     if file.contains("..") || file.contains("\\") || file.contains("%") { return http.Response.status(404) }
     if !(file == "/index.html" || file == "/favicon.svg" || file.starts_with("/assets/") || file.starts_with("/icons/")) { return http.Response.status(404) }
     let ext = file.split(".")
@@ -108,7 +108,7 @@ priv fn static_asset(path: str) -> http.Response needs { std.sys.Env, std.sys.Fs
         "svg" => "image/svg+xml", "png" => "image/png", "webp" => "image/webp", "json" => "application/json",
         "woff2" => "font/woff2", "wasm" => "application/wasm", _ => return http.Response.status(404)
     } }
-    let dir = std.os.env("VESPER_STATIC_DIR") ?? "web/dist"
+    let dir = std.os.env("VESPER_STATIC_DIR") ?? "wasm/dist"
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir$file", 16777216) ?? return http.Response.status(404)
     let response = http.Response.bytes(200, bytes.into_vec())
     response.content_type = mime

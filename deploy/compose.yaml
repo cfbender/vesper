@@ -7,7 +7,7 @@
 #                 VESPER_UID/VESPER_GID (see deploy/env.example)
 #   vesper.env    secret environment values, 0600 root (see deploy/vesper.env.example)
 #   config/       authoritative YAML           -> /config
-#   data/         SQLite state (vesper.db)      -> /data
+#   data/         SQLite (vesper-native.db)     -> /data
 #   secrets/      secret files and CA bundles   -> /run/secrets (read-only)
 #
 # Network design:

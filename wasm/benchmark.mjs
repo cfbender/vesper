@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dashboard } from './bridge.js';
 
-const bytes = await readFile(new URL('../web/dist/assets/wasm/dashboard.wasm', import.meta.url));
+const bytes = await readFile(new URL('./dist/assets/wasm/dashboard.wasm', import.meta.url));
 const { instance } = await WebAssembly.instantiate(bytes);
 const app = dashboard(instance).openDashboard();
 const now = Date.now();

@@ -40,7 +40,7 @@ checks:
 
 ## Labels
 
-A label `vesper.<service>.<path>` sets `<path>` in the service's YAML, with dots between keys. Any field from the [configuration reference](../crates/core/CONFIGURATION.md) works except `maintenance`:
+A label `vesper.<service>.<path>` sets `<path>` in the service's YAML, with dots between keys. Any field from the [configuration reference](configuration.md) works except `maintenance`:
 
 | Label | YAML |
 | --- | --- |

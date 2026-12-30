@@ -1,12 +1,73 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ! -x "$HOME/.cargo/bin/rustup" ]] && ! command -v rustup >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || {
+  echo 'The pinned Blood SDK requires Linux x86-64.' >&2
+  exit 1
+}
+scratch="$repo_root/.amp/in/orb-backup"
+mkdir -p "$scratch"
+sudo_cmd=()
+if (( EUID != 0 )); then sudo_cmd=(sudo -n); fi
+TIMEFORMAT='Step completed in %3R seconds'
+
+echo 'Checking native build and test dependencies'
+packages=(
+  ca-certificates curl git unzip clang clang-19 lld build-essential
+  libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev
+  libfreetype-dev libharfbuzz-dev libfontconfig-dev libjpeg-dev libpng-dev libwebp-dev
+  libssl-dev openssl mesa-vulkan-drivers python3
+)
+missing=()
+for package in "${packages[@]}"; do
+  if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true) != 'install ok installed' ]]; then
+    missing+=("$package")
+  fi
+done
+if (( ${#missing[@]} )); then
+  time "${sudo_cmd[@]}" apt-get update
+  time "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
 fi
-source "$HOME/.cargo/env"
-rustup toolchain install
-rustup show active-toolchain
-cargo fetch
-if [[ -f web/package-lock.json ]]; then
-  npm ci --prefix web
+
+# Match the release pins and checksums in Dockerfile.
+download() {
+  local url=$1 archive=$2 checksum=$3
+  if [[ ! -f "$archive" ]]; then
+    curl --compressed -fsSL --retry 3 "$url" -o "$archive.download"
+    mv "$archive.download" "$archive"
+  fi
+  echo "$checksum  $archive" | sha256sum -c -
+}
+
+echo 'Checking Blood 0.0.28 SDK and matching std-store'
+blood_dir=/opt/blood-0.0.28
+if [[ ! -x "$blood_dir/blood" || ! -d "$blood_dir/std-store" ]]; then
+  archive="$scratch/blood-0.0.28-linux-x86_64.tar.gz"
+  time download https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz \
+    "$archive" 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+  "${sudo_cmd[@]}" mkdir -p "$blood_dir"
+  time "${sudo_cmd[@]}" tar -C "$blood_dir" -xzf "$archive"
 fi
+
+echo 'Checking wgpu-native v29.0.1.1 and Linux UI headers'
+wgpu_dir=/opt/wgpu-native-29.0.1.1
+if [[ ! -f "$wgpu_dir/lib/libwgpu_native.so" || ! -f "$wgpu_dir/include/webgpu/webgpu.h" || ! -f "$wgpu_dir/include/webgpu/wgpu.h" ]]; then
+  archive="$scratch/wgpu-linux-x86_64-release.zip"
+  time download https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip \
+    "$archive" 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+  time "${sudo_cmd[@]}" unzip -qo "$archive" 'include/webgpu/*' lib/libwgpu_native.so -d "$wgpu_dir"
+fi
+"${sudo_cmd[@]}" mkdir -p /usr/local/include/webgpu /usr/local/lib
+"${sudo_cmd[@]}" install -C -m 0644 "$wgpu_dir"/include/webgpu/* /usr/local/include/webgpu/
+"${sudo_cmd[@]}" install -C -m 0755 "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
+"${sudo_cmd[@]}" ldconfig
+
+"${sudo_cmd[@]}" ln -sfn "$blood_dir/blood" /usr/local/bin/blood
+export PATH="/usr/local/bin:$PATH"
+blood --version
+echo 'Fetching pinned native Blood packages'
+time (cd native && blood pkg fetch)
+echo 'Installing WASM browser test dependencies'
+time npm ci --prefix wasm --no-audit --no-fund

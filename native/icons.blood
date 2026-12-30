@@ -14,7 +14,7 @@ priv fn valid_upload_name(name: str) -> bool {
 }
 
 priv fn icon_catalog(dir: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
-    let root = std.os.env("VESPER_STATIC_DIR") ?? "web/dist"
+    let root = std.os.env("VESPER_STATIC_DIR") ?? "wasm/dist"
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/icons/catalog.json", 2097152) ?? std.bytes.Bytes.new()
     let catalog = std.json.decode_bytes<IconCatalog>(bytes) ?? IconCatalog { icons: [] }
     let entries = std.sys.Fs.list(dir) ?? return icon_error(400, "Icon storage is unavailable")

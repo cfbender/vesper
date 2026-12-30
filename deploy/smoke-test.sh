@@ -21,7 +21,7 @@
 set -euo pipefail
 
 image=${1:-vesper:smoke}
-db_file=${2:-vesper.db}
+db_file=vesper-native.db
 repo=$(cd "$(dirname "$0")/.." && pwd)
 curl_image=${CURL_IMAGE:-curlimages/curl:8.11.1}
 origin=https://status.example.test
@@ -148,7 +148,9 @@ req() {
 expect "trusted GET /healthz" 200 "$(req ct GET /healthz)"
 expect "untrusted GET /healthz (public liveness)" 200 "$(req cu GET /healthz)"
 expect "trusted GET /" 200 "$(req ct GET /)"
-grep -qi '<html' "$tmp/body" && pass "/ serves the web UI" || fail "/ did not return HTML"
+grep -q '/assets/wasm/host.js' "$tmp/body" && pass "/ loads the Blood dashboard" || fail "missing dashboard entry point"
+expect "dashboard module" 200 "$(req ct GET /assets/wasm/dashboard.wasm)"
+[[ $(head -c 4 "$tmp/body" | od -An -tx1 | tr -d ' \n') == 0061736d ]] && pass "Wasm header" || fail "invalid Wasm header"
 expect "untrusted GET /api/snapshot" 403 "$(req cu GET /api/snapshot)"
 jq -e '.error | strings' "$tmp/body" >/dev/null 2>&1 && pass "403 body is {error}" || fail "403 body is not {error}"
 expect "untrusted GET /" 403 "$(req cu GET /)"

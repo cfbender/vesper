@@ -183,7 +183,7 @@ priv fn settings_page(v: View) -> str {
     }
     out.push(kind_reference(s))
     out.push("</section>")
-    if s.config is .Some(config) { out.push(settings_policy(config.defaults, config.network)) }
+    if s.config.clone() is .Some(config) { out.push(settings_policy(config.defaults, config.network)) }
     out.push("<section class='card' aria-labelledby='access-title'><h2 id='access-title'>Access</h2><p>Warning: Vesper has no built-in login. Authentication at your reverse proxy is optional; without it, anyone who can reach Vesper has full administrator access. Restrict network access or configure authentication. Vesper cannot verify your proxy’s authentication setup.</p></section>")
     out.push("<section class='card' aria-labelledby='credits-title'><h2 id='credits-title'>Credits</h2><p class='note'>Service logos: Homarr Labs Dashboard Icons, Apache License 2.0 (<a href='/icons/dashboard/LICENSE'>license</a>, <a href='/icons/dashboard/NOTICE.md'>notice</a>). Product names and logos are trademarks of their respective owners and imply no endorsement. Icons are served locally; Vesper makes no CDN requests.</p></section>")
     out
