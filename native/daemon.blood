@@ -21,9 +21,12 @@ priv fn service_view(s: Service) -> ServiceView {
     ServiceView { id: s.id.clone(), machine: s.machine.clone(), service: s.service.clone(), checks: move checks }
 }
 
+priv struct ServerConfig { host: str, proxied: bool, csrf: str }
+
 priv struct Api {
     app: Dashboard, host: str, services: Vec<Service>, source: str, filename: str, local: bool,
     started: str, revision: str, error: str = "", writable: bool, csrf: str,
+    sources: Map<str, str> = Map.new<str, str>(),
     next_read: u64 = 0, pending: Option<Replacement> = .None, proxied: bool = false, demo_mail: bool = false,
 }
 
@@ -40,17 +43,62 @@ priv fn action_path(id: str, action: Action) -> str {
 
 // Called with the API mutex held. Only the scheduler and heartbeat handler
 // publish daemon snapshots, in the same order as their SQLite commits.
-priv fn commit_batch(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, i: u64, move batch: Batch) -> bool
+priv fn commit_batch(mut api: Api, store: std.sync.Shared<std.sync.Mutex<Store>>, i: u64, move batch: Batch) -> bool
     needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
     let service = api.services[i].clone()
     evaluate_push(service, api.app.samples[i].due, mut batch)
     service.checks[0].channels.channels = []
-    let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut file: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
-        try record(service, file, batch.observations, batch.action, 0)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let saved = std.sync.Shared.with_mutex<Store, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut s: Store| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+        store_write<(Snapshot, Option<Vec<Alert>>)>(mut s, |mut db: bsqlite.Database| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+            try record_in_tx(mut db, service, batch.observations, batch.action, 0, now, false)
+        })
     })
     let .Some((sample, _)) = move saved else { return false }
     sample.due = move batch.due
     api.app.samples[i] = move sample
+    true
+}
+
+priv struct PendingBatch { index: u64, service: Service, batch: Batch }
+
+// Commit all drained scheduler probe batches in a single SQLite write transaction
+// so bursts of check completions pay one WAL fsync instead of one per service.
+priv fn commit_batches(mut api: Api, store: std.sync.Shared<std.sync.Mutex<Store>>, pending: Vec<PendingBatch>) -> bool
+    needs { OpenSSL, std.sys.Clock, std.sys.Fs } {
+    if pending.is_empty() { return true }
+    let prepared: Vec<PendingBatch> = []
+    for item in pending {
+        let i = item.index
+        let service = api.services[i].clone()
+        let batch = item.batch.clone()
+        evaluate_push(service, api.app.samples[i].due, mut batch)
+        service.checks[0].channels.channels = []
+        prepared.push(PendingBatch { index: i, service: move service, batch: move batch })
+    }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let saved = std.sync.Shared.with_mutex<Store, Option<Vec<Snapshot>>>(store, |mut s: Store| -> Option<Vec<Snapshot>> {
+        store_write<Vec<Snapshot>>(mut s, |mut db: bsqlite.Database| -> Option<Vec<Snapshot>> {
+            try {
+                let out: Vec<Snapshot> = []
+                for item in prepared {
+                    let (sample, _) = record_in_tx(mut db, item.service, item.batch.observations, item.batch.action, 0, now, false)?
+                    out.push(move sample)
+                }
+                move out
+            }
+        })
+    })
+    let .Some(samples) = move saved else { return false }
+    for j in 0..prepared.len() {
+        let i = prepared[j].index
+        let was_open = api.app.samples[i].open
+        let sample = samples[j].clone()
+        sample.due = prepared[j].batch.due.clone()
+        api.app.samples[i] = move sample
+        api.app.busy[i] = false
+        if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+    }
     true
 }
 
@@ -63,7 +111,7 @@ priv fn recheck_dependents(mut api: Api, i: u64) {
     }
 }
 
-priv fn heartbeat(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+priv fn heartbeat(mut api: Api, store: std.sync.Shared<std.sync.Mutex<Store>>, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let auth = http.header_str_opt(req, rx, "authorization") ?? ""
     if !auth.starts_with("Bearer ") { return http.Response.status(401) }
     for i in 0..api.services.len() {
@@ -89,44 +137,116 @@ priv fn heartbeat(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, pat
     http.Response.status(401)
 }
 
-priv fn route(mut api: Api, store: std.sync.Shared<std.sync.Mutex<str>>, req: http.WireRequest, rx: [u8]) -> http.Response
-    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+priv fn check_request_policy(cfg: ServerConfig, path: str, req: http.WireRequest, rx: [u8]) -> bool {
     let host = http.header_str_opt(req, rx, "host") ?? ""
     let origin = http.header_str_opt(req, rx, "origin") ?? ""
-    let expected = if api.proxied { "https://${api.host}" } else { "http://${api.host}" }
-    if !origin.is_empty() && origin != expected { return http.Response.status(403) }
-    if (http.header_str_opt(req, rx, "sec-fetch-site") ?? "") == "cross-site" { return http.Response.status(403) }
-    let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
-    if api.proxied && path.starts_with("/native/") { return http.Response.status(403) }
+    let expected = if cfg.proxied { "https://${cfg.host}" } else { "http://${cfg.host}" }
+    if !origin.is_empty() && origin != expected { return false }
+    if (http.header_str_opt(req, rx, "sec-fetch-site") ?? "") == "cross-site" { return false }
+    if cfg.proxied && path.starts_with("/native/") { return false }
     // A trusted proxy may rewrite Host to its upstream socket. Origin and
     // CSRF still use the configured public authority, never forwarded headers.
-    if !api.proxied && host != api.host { return http.Response.status(403) }
-    if req.head.method is .Get {
-        if path == "/healthz" { return http.Response.json(200, Liveness { status: "ok" }) }
-        if path == "/api/config" { return edit_route(api, path, req, rx) }
-        if path == "/api/notifications/kinds" { return http.Response.ok(provider_catalog()).with_content_type("application/json") }
-        if path == "/api/csrf" { return http.Response.json(200, Csrf { token: api.csrf.clone() }) }
-        if path == "/api/snapshot" {
-            return std.sync.Shared.with_mutex<str, http.Response>(store, |mut db: str| -> http.Response { web_snapshot(api, db) })
-        }
-        if path.starts_with("/api/checks/") && path.ends_with("/stats") {
-            for service in api.services {
-                for check in service.checks {
-                    if path == "/api/checks/${check.key}/stats" {
-                        return std.sync.Shared.with_mutex<str, http.Response>(store, |mut db: str| -> http.Response { stats_response(db, check.key) })
+    if !cfg.proxied && host != cfg.host { return false }
+    true
+}
+
+priv fn fill_native_uptime(mut fleet: Fleet, store: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let _ = std.sync.Shared.with_mutex<Store, Option<()>>(store, |mut s: Store| -> Option<()> {
+        store_read<()>(mut s, |mut db: bsqlite.Database| -> Option<()> {
+            try {
+                for i in 0..fleet.services.len() {
+                    for j in 0..fleet.services[i].checks.len() {
+                        if !fleet.samples[i].readings[j].uptime.is_empty() { continue }
+                        let windows = stats_windows(mut db, fleet.services[i].checks[j].key, now)?
+                        for k in 0..windows.len() {
+                            fleet.samples[i].readings[j].uptime.push(percent(windows[k].passes, windows[k].passes + windows[k].failures))
+                        }
                     }
                 }
             }
-            return http.Response.status(404)
-        }
+        })
+    })
+}
+
+priv fn compress_json(req: http.WireRequest, rx: [u8], move response: http.Response) -> http.Response {
+    if response.status != 200 || !accepts_gzip(req, rx) { return move response }
+    if response.body is .Text(body) && body.len() >= 1024 {
+        let gz = std.compress.gzip.compress_level(std.bytes.of_str(body), 1)
+        let out = http.Response.bytes(200, move gz)
+        out.content_type = response.content_type
+        out.headers = response.headers
+        return out.with_header("Content-Encoding", "gzip").with_header("Vary", "Accept-Encoding")
+    }
+    move response
+}
+
+priv fn route_unlocked(cfg: ServerConfig, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, cache: std.sync.Shared<std.sync.Mutex<Map<str, CachedAsset>>>, req: http.WireRequest, rx: [u8]) -> http.Response
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+    let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
+    if !check_request_policy(cfg, path, req, rx) { return http.Response.status(403) }
+    if req.head.method is .Get {
+        if path == "/healthz" { return http.Response.json(200, Liveness { status: "ok" }) }
+        if path == "/api/notifications/kinds" { return http.Response.ok(provider_catalog()).with_content_type("application/json") }
+        if path == "/api/csrf" { return http.Response.json(200, Csrf { token: cfg.csrf.clone() }) }
         if path == "/api/icons" || path.starts_with("/icons/uploads/") { return icon_route(path, req, rx) }
+        if path == "/api/config" {
+            let snap = std.sync.Shared.with_mutex<Api, (str, str, str, bool)>(state, |mut api: Api| -> (str, str, str, bool) {
+                (api.source.clone(), api.filename.clone(), api.revision.clone(), api.writable)
+            })
+            let body = editor_get(snap.0, snap.1, snap.2, snap.3) ?? return http.Response.status(500)
+            return http.Response.ok(move body).with_content_type("application/json")
+        }
+        if path == "/api/snapshot" {
+            let input = std.sync.Shared.with_mutex<Api, SnapshotInput>(state, |mut api: Api| -> SnapshotInput {
+                SnapshotInput { services: api.services.clone(), sources: api.sources.clone(),
+                    started: api.started.clone(), revision: api.revision.clone(), error: api.error.clone(), writable: api.writable }
+            })
+            let response = std.sync.Shared.with_mutex<Store, http.Response>(store, |mut s: Store| -> http.Response {
+                store_read<http.Response>(mut s, |mut db: bsqlite.Database| -> Option<http.Response> {
+                    .Some(web_snapshot_db(mut db, input))
+                }) ?? http.Response.status(500)
+            })
+            return compress_json(req, rx, move response)
+        }
+        if path.starts_with("/api/checks/") && path.ends_with("/stats") {
+            let found = std.sync.Shared.with_mutex<Api, Option<str>>(state, |mut api: Api| -> Option<str> {
+                for service in api.services {
+                    for check in service.checks {
+                        if path == "/api/checks/${check.key}/stats" { return .Some(check.key.clone()) }
+                    }
+                }
+                .None
+            })
+            let .Some(key) = move found else { return http.Response.status(404) }
+            let response = std.sync.Shared.with_mutex<Store, http.Response>(store, |mut s: Store| -> http.Response {
+                store_read<http.Response>(mut s, |mut db: bsqlite.Database| -> Option<http.Response> {
+                    .Some(stats_response_db(mut db, key))
+                }) ?? http.Response.status(500)
+            })
+            return compress_json(req, rx, move response)
+        }
         if path == "/native/v1/snapshot" {
-            let fleet = Fleet { services: api.app.configs.clone(), samples: api.app.samples.clone(), busy: api.app.busy.clone(), writable: api.writable }
-            for i in 0..fleet.samples.len() { fleet.samples[i].due = [] }
+            let fleet = std.sync.Shared.with_mutex<Api, Fleet>(state, |mut api: Api| -> Fleet {
+                let f = Fleet { services: api.app.configs.clone(), samples: api.app.samples.clone(), busy: api.app.busy.clone(), writable: api.writable }
+                for i in 0..f.samples.len() { f.samples[i].due = [] }
+                move f
+            })
+            fill_native_uptime(mut fleet, store)
             return http.Response.json(200, fleet)
         }
-        return static_asset(path)
+        return std.sync.Shared.with_mutex<Map<str, CachedAsset>, http.Response>(cache, |mut c: Map<str, CachedAsset>| -> http.Response {
+            static_asset(mut c, path, req, rx)
+        })
     }
+    std.sync.Shared.with_mutex<Api, http.Response>(state, |mut api: Api| -> http.Response {
+        route_mutation(mut api, store, path, req, rx)
+    })
+}
+
+priv fn route_mutation(mut api: Api, store: std.sync.Shared<std.sync.Mutex<Store>>, path: str, req: http.WireRequest, rx: [u8]) -> http.Response
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
+    let origin = http.header_str_opt(req, rx, "origin") ?? ""
     if req.head.method is .Post || req.head.method is .Put {
         if api.pending.is_some() && !(req.head.method is .Put) { return http.Response.status(503) }
         if req.head.method is .Post && path.starts_with("/api/heartbeat/") { return heartbeat(mut api, store, path, req, rx) }
@@ -192,21 +312,27 @@ priv layer TestLane(owner: u64, queue: http.OffloadQueue<http.Outcome>, jobs: st
     }
 }
 
-priv fn outbound_tests(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, jobs: std.sync.Channel<TestJob>)
+priv fn outbound_tests(cfg: ServerConfig, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, jobs: std.sync.Channel<TestJob>)
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
     loop {
         let work = jobs.recv() ?? return
         let TestJob { job, request } = move work
-        let copy = std.sync.Shared.with_mutex<Api, Api>(state, |mut api: Api| -> Api { api.clone() })
         let req = request.wire()
-        let answer = route(mut copy, store, req, request.rx.view_of())
-        let result = finish_response(store, req, request.rx.view_of(), move answer)
+        let rx = request.rx.view_of()
+        let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
+        let answer = if !check_request_policy(cfg, path, req, rx) {
+            http.Response.status(403)
+        } else {
+            let copy = std.sync.Shared.with_mutex<Api, Api>(state, |mut api: Api| -> Api { api.clone() })
+            route_mutation(mut copy, store, path, req, rx)
+        }
+        let result = finish_response(store, req, rx, move answer)
         request.rx.zeroize()
         let _ = job.complete(move result)
     }
 }
 
-priv layer Server(move state: std.sync.Shared<std.sync.Mutex<Api>>, move store: std.sync.Shared<std.sync.Mutex<str>>): http.Exchange
+priv layer Server(cfg: ServerConfig, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, cache: std.sync.Shared<std.sync.Mutex<Map<str, CachedAsset>>>): http.Exchange
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/api/draft/test", 1, .Worker {})?
@@ -215,9 +341,7 @@ priv layer Server(move state: std.sync.Shared<std.sync.Mutex<Api>>, move store: 
     fn handle(meta: http.RequestMeta, mut request: http.Request, body: http.CompletedBody) -> http.Outcome {
         let req = request.wire()
         let rx = request.rx.view_of()
-        let answer = std.sync.Shared.with_mutex<Api, http.Response>(state, |mut api: Api| -> http.Response {
-            route(mut api, store, req, rx)
-        })
+        let answer = route_unlocked(cfg, state, store, cache, req, rx)
         if answer.status == 200 && req.head.method is .Put {
             // Let the scheduler commit before the caller refreshes. Never hold
             // its mutex while waiting for a worker or a configuration swap.
@@ -234,11 +358,17 @@ priv layer Server(move state: std.sync.Shared<std.sync.Mutex<Api>>, move store: 
     }
 }
 
-priv fn finish_response(store: std.sync.Shared<std.sync.Mutex<str>>, req: http.WireRequest, rx: [u8], move answer: http.Response) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn finish_response(store: std.sync.Shared<std.sync.Mutex<Store>>, req: http.WireRequest, rx: [u8], move answer: http.Response) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
     let path = std.text.from_utf8_lossy(http.path_bytes(rx, req.head))
     if answer.status == 200 && (req.head.method is .Put || req.head.method is .Post) {
-        let logged = std.sync.Shared.with_mutex<str, bool>(store, |mut file: str| -> bool { (try audit_management(file, path, answer)) is .Ok(_) })
-        if !logged { answer = http.Response.json(500, EditorError { error: "Action completed but audit logging failed" }) }
+        if audit_management_entry(path, answer) is .Some((verb, target)) {
+            let logged = std.sync.Shared.with_mutex<Store, bool>(store, |mut s: Store| -> bool {
+                store_write<()>(mut s, |mut db: bsqlite.Database| -> Option<()> {
+                    try audit_management_db(mut db, verb, target)
+                }).is_some()
+            })
+            if !logged { answer = http.Response.json(500, EditorError { error: "Action completed but audit logging failed" }) }
+        }
     }
     if path.starts_with("/api/") && answer.status >= 400 && !answer.content_type.starts_with("application/json") {
         let error = match answer.status {
@@ -249,23 +379,49 @@ priv fn finish_response(store: std.sync.Shared<std.sync.Mutex<str>>, req: http.W
         answer = http.Response.json(answer.status, EditorError { error })
     }
     let scripts = if answer.content_type.starts_with("text/html") { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
-    let safe = answer.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Content-Security-Policy", "${scripts}default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    let safe = move answer
+    if !safe.headers.contains("Cache-Control:") { safe = safe.with_header("Cache-Control", "no-store") }
+    if !safe.headers.contains("X-Content-Type-Options:") { safe = safe.with_header("X-Content-Type-Options", "nosniff") }
+    safe = safe.with_header("Content-Security-Policy", "${scripts}default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     .Reply(move safe)
 }
 
-priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, stop: std.sync.Channel<bool>)
+priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, stop: std.sync.Channel<bool>, filename: str)
     needs { OpenSSL, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let next_read = 0u64
     loop {
+        // Poll configuration files outside the API mutex so disk I/O never stalls HTTP traffic.
+        let now = std.sys.Clock.now()
+        let polled: Option<Option<str>> = .None
+        if now >= next_read {
+            next_read = now + 2000000000
+            polled = .Some(try load_source(filename))
+        }
+        let drained: Vec<Update> = []
+        while results.try_recv() is .Ok(update) { drained.push(move update) }
         let ok = std.sync.Shared.with_mutex<Api, bool>(state, |mut api: Api| -> bool {
-            while results.try_recv() is .Ok(update) {
-                let i = update.index
-                let was_open = api.app.samples[i].open
+            let batches: Vec<PendingBatch> = []
+            for update in drained {
                 if update.batch is .Some(batch) {
-                    if !commit_batch(mut api, store, i, batch.clone()) { std.sys.Stdio.eprintln("Could not persist probe results"); return false }
-                    api.app.busy[i] = false
-                } else if !receive(mut api.app, move update) { return false }
-                if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+                    batches.push(PendingBatch { index: update.index, service: api.services[update.index].clone(), batch: batch.clone() })
+                } else {
+                    let i = update.index
+                    let was_open = api.app.samples[i].open
+                    if !receive(mut api.app, update.clone()) { return false }
+                    if was_open && !api.app.samples[i].open { recheck_dependents(mut api, i) }
+                }
+            }
+            if !commit_batches(mut api, store, batches) {
+                std.sys.Stdio.eprintln("Could not persist probe results")
+                return false
+            }
+            if api.pending.is_none() {
+                if polled is .Some(read_res) {
+                    match move read_res {
+                        .Some(src) => { let _ = reload_from(mut api, move src) }
+                        .None => { api.error = "Could not read configuration" }
+                    }
+                }
             }
             let old = api.services[0].checks[0].concurrency
             update_config(mut api, store)
@@ -276,7 +432,7 @@ priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Sh
                 for i in 0..old { if jobs.send(.Resize(desired)) is .Err(_) { return false } }
             }
             let _ = refresh_time(mut api.app)
-            let _ = dispatch(mut api.app, api.services, jobs, api.pending.is_some(), true)
+            let _ = dispatch(mut api.app, api.services, jobs, api.pending.is_some(), !api.demo_mail)
             true
         })
         if !ok { stop.close(); break }
@@ -284,8 +440,8 @@ priv fn schedule(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Sh
     }
 }
 
-priv fn serve_connections(raw: i32, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, stop: std.sync.Channel<bool>)
-    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, IconDecoder, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_connections(raw: i32, cfg: ServerConfig, state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, stop: std.sync.Channel<bool>, signals: Option<std.sys.SignalWatcher>) -> bool
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, IconDecoder, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     defer stop.close()
     let sockets = http.SocketTransport { listener: raw }
     let reactor = http.Reactor.open(http.Config { max_body: 2097152 + 8192 }, raw, 64)?
@@ -297,14 +453,21 @@ priv fn serve_connections(raw: i32, state: std.sync.Shared<std.sync.Mutex<Api>>,
     defer queue.release()
     let jobs = std.sync.Channel.new<TestJob>(2)
     defer jobs.close_drain(|move item: TestJob| { let TestJob { job, request } = move item; job.cancel() })
-    provide { Server(state.share(), store.share()), http.SseHub.None, http.PipeLane.None, TestLane(reactor.id(), queue, jobs) } {
+    let cache = std.sync.Shared.new_mutex<Map<str, CachedAsset>>(Map.new<str, CachedAsset>())
+    defer std.sync.Shared.release_mutex(move cache)
+    let signaled = false
+    provide { Server(cfg, state, store, cache), http.SseHub.None, http.PipeLane.None, TestLane(reactor.id(), queue, jobs) } {
         let router = http.compile_exchange()?
         defer http.WorkerLane.release_reactor(reactor.id())
         defer reactor.release_pipe_lane()
         scope {
-            let first = fork { outbound_tests(state, store, jobs) }
-            let second = fork { outbound_tests(state, store, jobs) }
+            let first = fork { outbound_tests(cfg, state, store, jobs) }
+            let second = fork { outbound_tests(cfg, state, store, jobs) }
             while !(stop.try_recv() is .Err(.Closed)) {
+                if signals is .Some(w) && (std.sys.Signals.try_recv(w) ?? .None).is_some() {
+                    signaled = true
+                    break
+                }
                 reactor.wait_capped(std.sys.Clock.now() / 1000000, 20) ?? break
                 reactor.dispatch_exchange_sockets(sockets, router, session, date.now()) ?? break
             }
@@ -313,9 +476,10 @@ priv fn serve_connections(raw: i32, state: std.sync.Shared<std.sync.Mutex<Api>>,
             std.tasks.Task.join_ok(move second)
         }
     }
+    signaled
 }
 
-priv fn daemon(move app: Dashboard, services: Vec<Service>, store: std.sync.Shared<std.sync.Mutex<str>>, port: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, filename: str, source: str, local: bool, listener: Listener, smtp: u16) -> u8
+priv fn daemon(move app: Dashboard, services: Vec<Service>, store: std.sync.Shared<std.sync.Mutex<Store>>, port: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>, filename: str, source: str, local: bool, listener: Listener, smtp: u16, signals: Option<std.sys.SignalWatcher>) -> u8
     needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, IconDecoder } fails { std.sys.IoError } {
     let fd = http.listen_on(listener.bind, port)?
     defer std.sys.Net.close(move fd) ?? ()
@@ -327,25 +491,28 @@ priv fn daemon(move app: Dashboard, services: Vec<Service>, store: std.sync.Shar
     let proxied = !listener.peers.is_empty()
     let host = if proxied { listener.authority.clone() } else { "127.0.0.1:$port" }
     let writable = (std.os.env("VESPER_CONFIG_READ_ONLY") ?? if listener.server { "false" } else { "true" }) == "false" && std.sys.Fs.lstat(filename)?.mode & 146u16 != 0
+    let cfg = ServerConfig { host: host.clone(), proxied, csrf: csrf.clone() }
+    let sources = web_sources(filename, services)
     let api = Api { app: move app, host, proxied, demo_mail: smtp != 0, services: services.clone(), source: source.clone(), filename: filename.clone(), local,
-        started: stamp(std.sys.Clock.wall().ns / 1000000000), revision: revision(source), csrf, writable }
+        started: stamp(std.sys.Clock.wall().ns / 1000000000), revision: revision(source), csrf, writable, sources: move sources }
     let state = std.sync.Shared.new_mutex<Api>(move api)
     let stop = std.sync.Channel.new<bool>(1)
     let public = std.sync.Channel.new<i32>(32)
-    provide { std.sys.Env.Snapshot, TrustedPeers(listener.peers.clone(), public) } {
+    let clean = provide { std.sys.Env.Snapshot, TrustedPeers(listener.peers.clone(), public) } {
         scope {
             let health = fork { public_loop(public) }
-            let timer = fork { schedule(state, store, jobs, results, stop) }
+            let timer = fork { schedule(state, store, jobs, results, stop, filename) }
             let notifier = fork { if smtp == 0 { notification_loop(state, store, stop) } }
-            serve_connections(raw, state, store, stop) ?? ()
+            let stopped = serve_connections(raw, cfg, state, store, stop, signals) ?? false
             public.close()
             std.tasks.Task.join_ok(move health)
             std.tasks.Task.join_ok(move notifier)
             std.tasks.Task.join_ok(move timer)
+            stopped
         }
     }
     std.sync.Channel.release(move public)
     std.sync.Channel.release(move stop)
     std.sync.Shared.release_mutex(move state)
-    1
+    if clean { 0u8 } else { 1u8 }
 }

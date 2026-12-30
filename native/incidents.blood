@@ -1,11 +1,8 @@
 namespace native
 
-priv fn reconcile_incidents(path: str, services: Vec<Service>, restart: bool, stale: Vec<str> = []) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
+priv fn reconcile_incidents_db(mut db: bsqlite.Database, services: Vec<Service>, restart: bool, stale: Vec<str> = []) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
     let ids = Set.new<str>()
     for service in services { let _ = ids.insert(service.id.clone()) }
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    begin_store(mut db)?
     // Keep history, but never close an incident using pre-restart evidence.
     if restart {
         let _ = db.exec("""
@@ -27,8 +24,16 @@ priv fn reconcile_incidents(path: str, services: Vec<Service>, restart: bool, st
         let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stamp(now)), bsqlite.OwnedVal.text(target)]
         let _ = db.exec_params("UPDATE outages SET resolved=? WHERE target=? AND resolved IS NULL", args.view_of())?
     }
-    let _ = db.exec("COMMIT")?
     true
+}
+
+priv fn reconcile_incidents(path: str, services: Vec<Service>, restart: bool, stale: Vec<str> = []) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let ok = reconcile_incidents_db(mut db, services, restart, stale)?
+    let _ = db.exec("COMMIT")?
+    ok
 }
 
 priv fn incident_event(mut db: bsqlite.Database, id: str, at: i64, message: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -65,18 +70,20 @@ priv fn audit(mut db: bsqlite.Database, now: i64, verb: str, id: str) needs { st
     let _ = db.exec_params("INSERT INTO audit(at,action,target) VALUES(?,?,?)", args.view_of())?
 }
 
-priv fn audit_management(file: str, path: str, answer: http.Response) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn audit_management_entry(path: str, answer: http.Response) -> Option<(str, str)> {
     let parts = path.split("/")
-    let (verb, target) = if path == "/api/config/reload" { ("config.reload", "configuration") }
-        else if path.starts_with("/api/machines/") { ("config.machine.save", parts[3].clone()) }
-        else if path.starts_with("/api/services/") && parts.len() == 5 { ("config.service.save", "${parts[3]}/${parts[4]}") }
-        else if path.starts_with("/api/notifications/") { ("notification.test", parts[3].clone()) }
-        else if path == "/api/icons" {
-            let .Text(body) = answer.body else { return }
-            let receipt = std.json.decode<IconReceipt>(body) ?? return
-            ("icon.upload", receipt.id.clone())
-        } else { return }
-    let db = bsqlite.Database.open_rw(file)?
-    defer bsqlite.Database.close(move db)
+    if path == "/api/config/reload" { return .Some(("config.reload", "configuration")) }
+    if path.starts_with("/api/machines/") { return .Some(("config.machine.save", parts[3].clone())) }
+    if path.starts_with("/api/services/") && parts.len() == 5 { return .Some(("config.service.save", "${parts[3]}/${parts[4]}")) }
+    if path.starts_with("/api/notifications/") { return .Some(("notification.test", parts[3].clone())) }
+    if path == "/api/icons" {
+        let .Text(body) = answer.body else { return .None }
+        let receipt = std.json.decode<IconReceipt>(body) ?? return .None
+        return .Some(("icon.upload", receipt.id.clone()))
+    }
+    .None
+}
+
+priv fn audit_management_db(mut db: bsqlite.Database, verb: str, target: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     audit(mut db, std.sys.Clock.wall().ns / 1000000000, verb, target)?
 }

@@ -145,10 +145,18 @@ function send(action, fields = {}, reset = false) {
   }
 }
 
+let initialSnapshot;
+
 async function execute(effect) {
   let data;
   try {
-    data = effect.post ? await mutate(effect.path, effect.body ? JSON.parse(effect.body) : undefined) : await request(effect.path);
+    if (!effect.post && effect.path === 'snapshot' && initialSnapshot) {
+      const pending = initialSnapshot;
+      initialSnapshot = null;
+      data = await pending;
+    } else {
+      data = effect.post ? await mutate(effect.path, effect.body ? JSON.parse(effect.body) : undefined) : await request(effect.path);
+    }
   } catch (error) {
     return send('response', { request: effect, error: error.message });
   }
@@ -248,11 +256,18 @@ window.addEventListener('beforeunload', event => {
 });
 
 try {
-  const { instance } = await WebAssembly.instantiateStreaming(fetch('/assets/wasm/dashboard.wasm'));
+  // Fetch the Wasm module, initial snapshot, and icon catalog in parallel
+  // instead of waiting for Wasm download and instantiation first.
+  const wasmPromise = WebAssembly.instantiateStreaming(fetch('/assets/wasm/dashboard.wasm'));
+  initialSnapshot = request('snapshot');
+  initialSnapshot.catch(() => {});
+  const iconsPromise = request('icons');
+  iconsPromise.catch(() => {});
+  const { instance } = await wasmPromise;
   const api = dashboard(instance);
   app = api.openDashboard();
   openDraft = api.openDraft;
-  request('icons').then(data => {
+  iconsPromise.then(data => {
     for (const entry of data.icons.sort((a, b) => a.name.localeCompare(b.name))) catalog.add(entry);
   }, () => { catalog.error = 'Icon catalog unavailable'; }).then(() => {
     editor?.catalogChanged();

@@ -109,5 +109,10 @@ priv fn icon_route(path: str, req: http.WireRequest, rx: [u8]) -> http.Response 
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name", 2097152) ?? return icon_error(404, "Icon not found")
     if bytes.len() < 8 || !std.slice.eq(bytes.view_range(0, 8), ICON_SIGNATURE) { return icon_error(404, "Icon not found") }
     if std.enc.hex_32(sha256(bytes)) != name[..64] { return icon_error(404, "Icon not found") }
-    http.Response.bytes(200, bytes.into_vec()).with_content_type("image/png").with_header("X-Content-Type-Options", "nosniff")
+    let etag = "\"${name[..64]}\""
+    let cc = "private, max-age=31536000, immutable"
+    if etag_matches(req, rx, etag) {
+        return http.Response.status(304).with_header("ETag", etag).with_header("Cache-Control", cc)
+    }
+    http.Response.bytes(200, bytes.into_vec()).with_content_type("image/png").with_header("ETag", etag).with_header("Cache-Control", cc)
 }

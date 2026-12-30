@@ -85,6 +85,5 @@ priv fn command(args: Vec<str>, listener: Listener) -> u8 needs { OpenSSL, std.s
         std.sys.Stdio.write_out("Valid configuration: ${services.len()} services, ${checks.len()} checks.\n")?
         return 0
     }
-    if server && !(reconcile_incidents(args[2], services, true) ?? false) { std.sys.Stdio.eprintln("Cannot initialize incident database"); return 1 }
     run(services, args[2], smtp, args[0], port, args[1], source, local, listener)
 }

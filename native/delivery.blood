@@ -80,14 +80,23 @@ priv fn pending_alerts(mut db: bsqlite.Database, service: Service, s: Snapshot, 
 
 // Manual tests can retry a rejected revision and bypass transient backoff,
 // but a provider's Retry-After applies even to an explicit test.
+priv fn test_delay_db(mut db: bsqlite.Database, recipient: str, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now)]
+    let rows = db.query_params("SELECT retry_until FROM delivery_limits WHERE recipient=? AND retry_until>?", key.view_of())?
+    if rows.is_empty() { 0 } else { integer(rows, 0, 0)? - now }
+}
+
 priv fn test_delay(path: str, recipient: str, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     begin_store(mut db)?
-    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipient), .Int(now)]
-    let rows = db.query_params("SELECT retry_until FROM delivery_limits WHERE recipient=? AND retry_until>?", key.view_of())?
+    let wait = test_delay_db(mut db, recipient, now)?
     let _ = db.exec("COMMIT")?
-    if rows.is_empty() { 0 } else { integer(rows, 0, 0)? - now }
+    wait
+}
+
+priv fn save_test_outcome_db(mut db: bsqlite.Database, recipient: str, verdict: DeliveryResult, now: i64, version: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    channel_outcome(mut db, recipient, verdict, now, version, false)?
 }
 
 priv fn save_test_outcome(path: str, recipient: str, verdict: DeliveryResult, now: i64, version: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -127,6 +136,13 @@ priv fn channel_outcome(mut db: bsqlite.Database, recipient: str, verdict: Deliv
     }
 }
 
+priv fn save_digest_db(mut db: bsqlite.Database, port: u16, alerts: Vec<Alert>, verdict: DeliveryResult, now: i64, version: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    channel_outcome(mut db, alerts[0].recipient, verdict, now, version, true)?
+    let success = true
+    for alert in alerts { if !mark_delivery(mut db, port, alert, verdict, now)? { success = false } }
+    success
+}
+
 priv fn save_alert(path: str, port: u16, alert: Alert, verdict: DeliveryResult, now: i64, version: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     save_digest(path, port, [alert.clone()], verdict, now, version)?
 }
@@ -135,9 +151,7 @@ priv fn save_digest(path: str, port: u16, alerts: Vec<Alert>, verdict: DeliveryR
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?
-    channel_outcome(mut db, alerts[0].recipient, verdict, now, version, true)?
-    let success = true
-    for alert in alerts { if !mark_delivery(mut db, port, alert, verdict, now)? { success = false } }
+    let success = save_digest_db(mut db, port, alerts, verdict, now, version)?
     let _ = db.exec("COMMIT")?
     success
 }

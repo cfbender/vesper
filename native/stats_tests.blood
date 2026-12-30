@@ -88,3 +88,34 @@ test "stats migration backfills before applying per-check retention" {
         assert stats.events.len() == 50 && stats.events[0].message == "old"
     }
 }
+
+test "stats_windows separates 1d, 7d, 30d, 365d and older sample_hours boundaries" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        let c = checks[0]
+        let db = bsqlite.Database.open_rw("/windows")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        let now = 40000000i64
+        let floor = now - now % 3600
+        // Bucket 1: within 1d (and 1h)
+        append_sample(mut db, c, Observation { at: now - 30, code: 200, pass: true, ms: 10, message: "1h" }, false)?
+        // Bucket 2: between 1d and 7d (2 days ago)
+        append_sample(mut db, c, Observation { at: floor - 2 * 86400, code: 200, pass: true, ms: 20, message: "2d" }, false)?
+        append_sample(mut db, c, Observation { at: floor - 2 * 86400 + 1, code: 503, pass: false, ms: 99, message: "2d-fail" }, false)?
+        // Bucket 3: between 7d and 30d (15 days ago)
+        append_sample(mut db, c, Observation { at: floor - 15 * 86400, code: 200, pass: true, ms: 30, message: "15d" }, false)?
+        // Bucket 4: between 30d and 365d (100 days ago)
+        append_sample(mut db, c, Observation { at: floor - 100 * 86400, code: 200, pass: true, ms: 40, message: "100d" }, false)?
+        // Bucket 5: older than 365d (400 days ago, excluded from all windows)
+        append_sample(mut db, c, Observation { at: floor - 400 * 86400, code: 200, pass: true, ms: 50, message: "400d" }, false)?
+        let _ = db.exec("COMMIT")?
+        let stats = check_stats("/windows", c.key, now)?
+        assert stats.windows.len() == 5
+        assert stats.windows[0].passes == 1 && stats.windows[0].failures == 0 && (stats.windows[0].latency_avg_ms ?? 0.0) == 10.0
+        assert stats.windows[1].passes == 1 && stats.windows[1].failures == 0 && (stats.windows[1].latency_avg_ms ?? 0.0) == 10.0
+        assert stats.windows[2].passes == 2 && stats.windows[2].failures == 1 && (stats.windows[2].latency_avg_ms ?? 0.0) == 15.0
+        assert stats.windows[3].passes == 3 && stats.windows[3].failures == 1 && (stats.windows[3].latency_avg_ms ?? 0.0) == 20.0
+        assert stats.windows[4].passes == 4 && stats.windows[4].failures == 1 && (stats.windows[4].latency_avg_ms ?? 0.0) == 25.0
+    }
+}

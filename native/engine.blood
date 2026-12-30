@@ -44,7 +44,7 @@ priv fn evaluate_push(service: Service, current: Vec<u64>, mut batch: Batch) nee
     }
 }
 
-priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16) -> Option<Snapshot>
+priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.Shared<std.sync.Mutex<Store>>, smtp: u16) -> Option<Snapshot>
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client } {
     // Resolve once outside the database lock. The destination we mark must be
     // exactly the one used for transport, even if a secret rotates mid-flight.
@@ -57,8 +57,11 @@ priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.S
             current.checks[0].channels.channels.push(NotificationChannel { id: channel.id.clone(), kind: channel.kind.clone(), values: move values })
         }
     }
-    let saved = std.sync.Shared.with_mutex<str, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut path: str| -> Option<(Snapshot, Option<Vec<Alert>>)> {
-        try record(current, path, batch.observations, batch.action, smtp)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let saved = std.sync.Shared.with_mutex<Store, Option<(Snapshot, Option<Vec<Alert>>)>>(store, |mut s: Store| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+        store_write<(Snapshot, Option<Vec<Alert>>)>(mut s, |mut db: bsqlite.Database| -> Option<(Snapshot, Option<Vec<Alert>>)> {
+            try record_in_tx(mut db, current, batch.observations, batch.action, smtp, now, true)
+        })
     })
     let .Some((s, pending)) = move saved else { return .None }
     s.due = move batch.due
@@ -75,7 +78,11 @@ priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.S
                 deliver_notification(n, current.checks[0].channels.channels[alert.index], m)
             }
             let now = std.sys.Clock.wall().ns / 1000000000
-            let logged = std.sync.Shared.with_mutex<str, Option<bool>>(store, |mut path: str| -> Option<bool> { try save_alert(path, smtp, alert, verdict, now, n.revision) })
+            let logged = std.sync.Shared.with_mutex<Store, Option<bool>>(store, |mut s: Store| -> Option<bool> {
+                store_write<bool>(mut s, |mut db: bsqlite.Database| -> Option<bool> {
+                    try save_digest_db(mut db, smtp, [alert.clone()], verdict, now, n.revision)
+                })
+            })
             let .Some(accepted) = logged else { return .None }
             if !accepted { success = false }
         }
@@ -85,7 +92,7 @@ priv fn record_foreground(service: Service, move batch: Batch, store: std.sync.S
     .Some(move s)
 }
 
-priv fn worker(count: u64, store: std.sync.Shared<std.sync.Mutex<str>>, smtp: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>) -> u64
+priv fn worker(count: u64, store: std.sync.Shared<std.sync.Mutex<Store>>, smtp: u16, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Update>) -> u64
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.Client, std.tasks.Tasks } {
     if count > 1 {
         return provide { std.sys.Env.Snapshot } {
@@ -156,7 +163,7 @@ priv fn dispatch(mut app: Dashboard, configs: Vec<Service>, jobs: std.sync.Chann
     for i in 0..app.configs.len() {
         if app.busy[i] { continue }
         let ready = !app.actions[i].is_empty()
-        if !draining && configs[i].checks[0].channels.enabled && now >= app.next_delivery[i] { ready = true }
+        if !draining && !background_delivery && configs[i].checks[0].channels.enabled && now >= app.next_delivery[i] { ready = true }
         if !draining { for deadline in app.samples[i].due { if now >= deadline { ready = true; break } } }
         if ready {
             let action = if app.actions[i].is_empty() { Action.Scheduled } else { app.actions[i][0] }
@@ -197,13 +204,28 @@ priv fn dashboard(configs: Vec<Service>) -> Dashboard {
 }
 
 priv fn run(configs: Vec<Service>, path: str, smtp: u16, mode: str, port: u16, filename: str, source: str, local: bool, listener: Listener) -> u8 needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ui.WindowHost, IconDecoder } {
+    let store = std.sync.Shared.new_mutex<Store>(Store { path: path.clone() })
+    if mode == "daemon" {
+        let ready = std.sync.Shared.with_mutex<Store, bool>(store, |mut s: Store| -> bool {
+            store_write<bool>(mut s, |mut db: bsqlite.Database| -> Option<bool> {
+                try reconcile_incidents_db(mut db, configs, true)
+            }) ?? false
+        })
+        if !ready {
+            std.sync.Shared.release_mutex_with<Store>(move store, |move s: Store| { close_store(move s) })
+            std.sys.Stdio.eprintln("Cannot initialize incident database")
+            return 1
+        }
+    }
     let workers = if mode == "daemon" { configs[0].checks[0].concurrency } else { std.num.min<u64>(configs.len(), configs[0].checks[0].concurrency) }
     let capacity = std.num.max<u64>(configs.len(), workers)
     let jobs = std.sync.Channel.new<Job>(capacity)
     let results = std.sync.Channel.new<Update>(capacity + workers)
-    let store = std.sync.Shared.new_mutex<str>(path.clone())
     let app = dashboard(configs)
     if mode != "daemon" { let _ = dispatch(mut app, configs, jobs, false, false) }
+    let signals: Option<std.sys.SignalWatcher> = if mode == "daemon" {
+        try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
+    } else { .None }
     let code = provide { std.sys.Env.Snapshot } { scope {
         let pool = fork {
             let size = workers
@@ -212,7 +234,7 @@ priv fn run(configs: Vec<Service>, path: str, smtp: u16, mode: str, port: u16, f
         let exit = match mode {
             "watch" => watch(move app, configs, jobs, results)
             "monitor" => monitor(mut app, configs, jobs, results)
-            "daemon" => daemon(move app, configs, store, port, jobs, results, filename, source, local, listener, smtp) ?? { std.sys.Stdio.eprintln("HTTP server failed on port $port"); 1u8 }
+            "daemon" => daemon(move app, configs, store, port, jobs, results, filename, source, local, listener, smtp, signals) ?? { std.sys.Stdio.eprintln("HTTP server failed on port $port"); 1u8 }
             _ => check_once(mut app, results)
         }
         while jobs.try_recv() is .Ok(_) {}
@@ -223,6 +245,10 @@ priv fn run(configs: Vec<Service>, path: str, smtp: u16, mode: str, port: u16, f
     } }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move results)
-    std.sync.Shared.release_mutex(move store)
+    std.sync.Shared.release_mutex_with<Store>(move store, |move s: Store| { close_store(move s) })
+    match move signals {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+        .None => ()
+    }
     code
 }

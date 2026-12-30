@@ -68,15 +68,19 @@ priv fn rollup(mut db: bsqlite.Database, key: str, o: Observation, timed: bool) 
 @derive(std.Json) priv struct CheckEvent { at: str, health: str, message: str }
 @derive(std.Json) priv struct CheckStats { windows: Vec<StatsWindow>, hours: Vec<StatsHour> = [], events: Vec<CheckEvent> = [] }
 
-priv fn stats_row(rows: bsqlite.RowSet, i: u64, seconds: i64) -> StatsWindow fails { bsqlite.Error } {
-    let w = StatsWindow { seconds, passes: integer(rows, i, 0)?, failures: integer(rows, i, 1)? }
-    let count = integer(rows, i, 2)?
+priv fn stats_row_at(rows: bsqlite.RowSet, i: u64, col: u64, seconds: i64) -> StatsWindow fails { bsqlite.Error } {
+    let w = StatsWindow { seconds, passes: integer(rows, i, col)?, failures: integer(rows, i, col + 1)? }
+    let count = integer(rows, i, col + 2)?
     if count > 0 {
-        w.latency_avg_ms = .Some(integer(rows, i, 3)?.to_f64() / count.to_f64())
-        w.latency_min_ms = .Some(integer(rows, i, 4)?)
-        w.latency_max_ms = .Some(integer(rows, i, 5)?)
+        w.latency_avg_ms = .Some(integer(rows, i, col + 3)?.to_f64() / count.to_f64())
+        w.latency_min_ms = .Some(integer(rows, i, col + 4)?)
+        w.latency_max_ms = .Some(integer(rows, i, col + 5)?)
     }
     move w
+}
+
+priv fn stats_row(rows: bsqlite.RowSet, i: u64, seconds: i64) -> StatsWindow fails { bsqlite.Error } {
+    stats_row_at(rows, i, 0, seconds)?
 }
 
 priv fn stats_windows(mut db: bsqlite.Database, key: str, now: i64) -> Vec<StatsWindow> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -86,23 +90,50 @@ priv fn stats_windows(mut db: bsqlite.Database, key: str, now: i64) -> Vec<Stats
         FROM (SELECT pass, CASE WHEN pass AND code<>2 THEN ms END AS latency FROM samples WHERE target=? AND at>=? AND code<>-3)
         """, args.view_of())?
     let windows: Vec<StatsWindow> = [stats_row(raw, 0, 3600)?]
-    let days: Vec<i64> = [1, 7, 30, 365]
-    for d in days {
-        let seconds = d * 86400
-        let bounds: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(now / 3600 * 3600 - seconds + 3600)]
-        let rows = db.query_params("""
-            SELECT coalesce(sum(passes),0), coalesce(sum(failures),0), coalesce(sum(latency_count),0),
-                sum(latency_sum), min(latency_min), max(latency_max) FROM sample_hours WHERE target=? AND hour>=?
-            """, bounds.view_of())?
-        windows.push(stats_row(rows, 0, seconds)?)
-    }
+    let base = now / 3600 * 3600 + 3600
+    let bounds: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        .Int(base - 86400),
+        .Int(base - 7 * 86400),
+        .Int(base - 30 * 86400),
+        .Int(base - 365 * 86400),
+    ]
+    let rows = db.query_params("""
+        SELECT
+            coalesce(sum(CASE WHEN hour>=?2 THEN passes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?2 THEN failures ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?2 THEN latency_count ELSE 0 END),0),
+            sum(CASE WHEN hour>=?2 THEN latency_sum END),
+            min(CASE WHEN hour>=?2 THEN latency_min END),
+            max(CASE WHEN hour>=?2 THEN latency_max END),
+            coalesce(sum(CASE WHEN hour>=?3 THEN passes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?3 THEN failures ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?3 THEN latency_count ELSE 0 END),0),
+            sum(CASE WHEN hour>=?3 THEN latency_sum END),
+            min(CASE WHEN hour>=?3 THEN latency_min END),
+            max(CASE WHEN hour>=?3 THEN latency_max END),
+            coalesce(sum(CASE WHEN hour>=?4 THEN passes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?4 THEN failures ELSE 0 END),0),
+            coalesce(sum(CASE WHEN hour>=?4 THEN latency_count ELSE 0 END),0),
+            sum(CASE WHEN hour>=?4 THEN latency_sum END),
+            min(CASE WHEN hour>=?4 THEN latency_min END),
+            max(CASE WHEN hour>=?4 THEN latency_max END),
+            coalesce(sum(passes),0),
+            coalesce(sum(failures),0),
+            coalesce(sum(latency_count),0),
+            sum(latency_sum),
+            min(latency_min),
+            max(latency_max)
+        FROM sample_hours WHERE target=?1 AND hour>=?5
+        """, bounds.view_of())?
+    windows.push(stats_row_at(rows, 0, 0, 86400)?)
+    windows.push(stats_row_at(rows, 0, 6, 7 * 86400)?)
+    windows.push(stats_row_at(rows, 0, 12, 30 * 86400)?)
+    windows.push(stats_row_at(rows, 0, 18, 365 * 86400)?)
     move windows
 }
 
-priv fn check_stats(path: str, key: str, now: i64) -> CheckStats needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    begin_store(mut db)?
+priv fn check_stats_db(mut db: bsqlite.Database, key: str, now: i64) -> CheckStats needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let stats = CheckStats { windows: stats_windows(mut db, key, now)? }
     let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), .Int(now / 3600 * 3600 - 719*3600)]
     let hours = db.query_params("SELECT passes,failures,latency_count,latency_sum,latency_min,latency_max,hour FROM sample_hours WHERE target=? AND hour>=? ORDER BY hour", args.view_of())?
@@ -117,8 +148,21 @@ priv fn check_stats(path: str, key: str, now: i64) -> CheckStats needs { std.sys
         stats.events.push(CheckEvent { at: stamp(integer(events, i, 0)?).replace("Z", ".000Z"),
             health: std.text.ascii_lower_str(string_cell(events, i, 1)?), message: string_cell(events, i, 2)? })
     }
+    move stats
+}
+
+priv fn check_stats(path: str, key: str, now: i64) -> CheckStats needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let stats = check_stats_db(mut db, key, now)?
     let _ = db.exec("COMMIT")?
     move stats
+}
+
+priv fn stats_response_db(mut db: bsqlite.Database, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let stats = check_stats_db(mut db, key, std.sys.Clock.wall().ns / 1000000000) ?? return http.Response.status(500)
+    http.Response.json(200, stats)
 }
 
 priv fn stats_response(path: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {

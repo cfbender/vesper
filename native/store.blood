@@ -95,7 +95,7 @@ priv fn percent(passes: i64, total: i64) -> str {
     "${tenths / 10}.${tenths % 10}%"
 }
 
-priv fn reading(mut db: bsqlite.Database, c: Config, now: i64) -> Reading needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+priv fn reading(mut db: bsqlite.Database, c: Config, now: i64, include_uptime: bool = true) -> Reading needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key)]
     let rows = db.query_params("SELECT at, code, pass, ms, health, message FROM samples WHERE target=? ORDER BY id DESC LIMIT 40", key.view_of())?
     let r = Reading {}
@@ -109,9 +109,11 @@ priv fn reading(mut db: bsqlite.Database, c: Config, now: i64) -> Reading needs 
         r.recent.push(integer(rows, i, 2)? == 1)
         r.latency.push(integer(rows, i, 3)?)
     }
-    let windows = stats_windows(mut db, c.key, now)?
-    for i in 0..windows.len() {
-        r.uptime.push(percent(windows[i].passes, windows[i].passes + windows[i].failures))
+    if include_uptime {
+        let windows = stats_windows(mut db, c.key, now)?
+        for i in 0..windows.len() {
+            r.uptime.push(percent(windows[i].passes, windows[i].passes + windows[i].failures))
+        }
     }
     let changes = db.query_params("SELECT at, health, message, code FROM check_events WHERE target=? ORDER BY id DESC LIMIT 3", key.view_of())?
     for i in 0..changes.len() {
@@ -141,6 +143,8 @@ priv fn begin_store(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
         CREATE INDEX IF NOT EXISTS samples_target ON samples(target,id);
         CREATE INDEX IF NOT EXISTS samples_window ON samples(target,at,pass);
         CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY, target TEXT, opened TEXT, resolved TEXT);
+        CREATE INDEX IF NOT EXISTS outages_target ON outages(target,id);
+        CREATE INDEX IF NOT EXISTS outages_resolved ON outages(resolved,id);
         CREATE TABLE IF NOT EXISTS alerts(outage INTEGER, port INTEGER, event TEXT, accepted INTEGER, PRIMARY KEY(outage,event));
         CREATE TABLE IF NOT EXISTS deliveries(outage INTEGER, recipient TEXT, sent INTEGER, reminded INTEGER, recovered INTEGER,
           failed TEXT, PRIMARY KEY(outage,recipient));
@@ -163,17 +167,94 @@ priv fn begin_store(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     init_stats(mut db)?
 }
 
+// Persistent SQLite writer kept open in WAL mode with full per-commit durability
+// so steady-state reads and writes reuse the page cache instead of re-running
+// writer admission and DDL on every operation.
+priv linear struct Store {
+    path: str,
+    db: Option<bsqlite.Database> = .None,
+}
+
+priv fn close_store(move s: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move s
+    match move db {
+        .Some(conn) => bsqlite.Database.close(move conn)
+        .None => ()
+    }
+}
+
+priv fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?
+    begin_store(mut db)?
+    let _ = db.exec("COMMIT")?
+    move db
+}
+
+priv fn store_read<R>(mut s: Store, f: |mut bsqlite.Database| -> Option<R> from { f }) -> Option<R>
+    needs { std.sys.Fs } {
+    let db = match std.mem.replace(mut s.db, .None) {
+        .Some(conn) => move conn
+        .None => {
+            let opened: Option<bsqlite.Database> = try open_store(s.path)
+            let .Some(conn) = move opened else { return .None }
+            move conn
+        }
+    }
+    let result = f(mut db)
+    if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+    if db.is_poisoned() {
+        bsqlite.Database.close(move db)
+    } else {
+        match std.mem.replace(mut s.db, .Some(move db)) {
+            .Some(old) => bsqlite.Database.close(move old)
+            .None => ()
+        }
+    }
+    move result
+}
+
+priv fn store_write<R>(mut s: Store, f: |mut bsqlite.Database| -> Option<R> from { f }) -> Option<R>
+    needs { std.sys.Fs } {
+    let db = match std.mem.replace(mut s.db, .None) {
+        .Some(conn) => move conn
+        .None => {
+            let opened: Option<bsqlite.Database> = try open_store(s.path)
+            let .Some(conn) = move opened else { return .None }
+            move conn
+        }
+    }
+    let committed = false
+    let result: Option<R> = .None
+    if (try db.exec("BEGIN IMMEDIATE")) is .Ok(_) {
+        if f(mut db) is .Some(value) && (try db.exec("COMMIT")) is .Ok(_) {
+            committed = true
+            result = .Some(move value)
+        }
+    }
+    if !committed {
+        if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        // After an uncertain publish or poisoned pager, close and reopen on the next call.
+        bsqlite.Database.close(move db)
+    } else if db.is_poisoned() {
+        bsqlite.Database.close(move db)
+    } else {
+        match std.mem.replace(mut s.db, .Some(move db)) {
+            .Some(old) => bsqlite.Database.close(move old)
+            .None => ()
+        }
+    }
+    move result
+}
+
 priv fn delivery_status(smtp: u16, accepted: bool) -> str {
     if smtp == 0 { return if accepted { "Delivered" } else { "Delivery failed" } }
     if accepted { "SMTP accepted" } else { "SMTP failed" }
 }
 
-priv fn record(service: Service, path: str, observations: Vec<Option<Observation>>, action: Action, smtp: u16) -> (Snapshot, Option<Vec<Alert>>)
-    needs { OpenSSL, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    begin_store(mut db)?
-    let now = std.sys.Clock.wall().ns / 1000000000
+priv fn record_in_tx(mut db: bsqlite.Database, service: Service, observations: Vec<Option<Observation>>, action: Action, smtp: u16, now: i64, include_uptime: bool) -> (Snapshot, Option<Vec<Alert>>)
+    needs { OpenSSL, std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id)]
     let active = db.query_params("SELECT id FROM outages WHERE target=? AND resolved IS NULL", key.view_of())?
     let was_open = !active.is_empty()
@@ -183,7 +264,7 @@ priv fn record(service: Service, path: str, observations: Vec<Option<Observation
     for i in 0..service.checks.len() {
         let c = service.checks[i]
         if observations[i] is .Some(o) { append_sample(mut db, c, o, was_open)? }
-        let r = reading(mut db, c, now)?
+        let r = reading(mut db, c, now, include_uptime)?
         latest = std.num.max<i64>(latest, r.at)
         s.readings.push(move r)
     }
@@ -247,6 +328,16 @@ priv fn record(service: Service, path: str, observations: Vec<Option<Observation
         if !previous.is_empty() { s.mail = delivery_status(smtp, accepted) }
     }
     let alert: Option<Vec<Alert>> = if enabled { pending_alerts(mut db, service, s, smtp, now)? } else { .None }
-    let _ = db.exec("COMMIT")?
     (move s, move alert)
+}
+
+priv fn record(service: Service, path: str, observations: Vec<Option<Observation>>, action: Action, smtp: u16) -> (Snapshot, Option<Vec<Alert>>)
+    needs { OpenSSL, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let result = record_in_tx(mut db, service, observations, action, smtp, now, true)?
+    let _ = db.exec("COMMIT")?
+    move result
 }

@@ -1,5 +1,6 @@
 """Exercise the browser and push contracts on a disposable native daemon."""
 import base64
+import gzip
 import json
 import os
 import secrets
@@ -78,6 +79,32 @@ machines:
         icon = request('/api/icons', 'POST', multipart, **form)
         assert request(icon['url']).startswith(png[:8])
         assert icon['id'] in {entry['id'] for entry in request('/api/icons')['icons']}
+        def raw_get(path, **hdrs):
+            conn = HTTPConnection('127.0.0.1', port, timeout=3)
+            try:
+                conn.request('GET', path, None, hdrs)
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+        st, hdrs, _ = raw_get('/')
+        assert st == 200 and hdrs.get('Cache-Control') == 'no-store', (st, hdrs)
+        st, hdrs, raw_js = raw_get('/assets/wasm/host.js')
+        etag = hdrs.get('ETag')
+        assert st == 200 and etag and hdrs.get('Cache-Control') == 'private, no-cache', (st, hdrs)
+        st304, _, body304 = raw_get('/assets/wasm/host.js', **{'If-None-Match': etag})
+        assert st304 == 304 and not body304, (st304, len(body304))
+        st, hdrs, gz_js = raw_get('/assets/wasm/host.js', **{'Accept-Encoding': 'gzip'})
+        assert st == 200 and hdrs.get('Content-Encoding') == 'gzip' and 'Accept-Encoding' in hdrs.get('Vary', ''), hdrs
+        assert gzip.decompress(gz_js) == raw_js
+        st, hdrs, snap_body = raw_get('/api/snapshot', **{'Accept-Encoding': 'gzip'})
+        assert st == 200 and hdrs.get('Cache-Control') == 'no-store', hdrs
+        snap_raw = gzip.decompress(snap_body) if hdrs.get('Content-Encoding') == 'gzip' else snap_body
+        assert json.loads(snap_raw)['machines']
+        st, hdrs, _ = raw_get(icon['url'])
+        assert st == 200 and hdrs.get('Cache-Control') == 'private, max-age=31536000, immutable' and hdrs.get('ETag'), hdrs
+        st304, _, body304 = raw_get(icon['url'], **{'If-None-Match': hdrs['ETag']})
+        assert st304 == 304 and not body304, (st304, len(body304))
         request('/api/icons', 'POST', multipart.replace(png, b'<svg/>'), 400, **form)
         beat = '/api/heartbeat/lab/worker/beat'
         request(beat, 'POST', {'healthy': True}, 401, Authorization='Bearer wrong')
@@ -94,6 +121,9 @@ machines:
             wait(lambda: bool(request('/api/snapshot')['incidents'][0]['acknowledged_at']) == acknowledged)
         events = request('/api/snapshot')['incidents'][0]['events']
         assert {'Acknowledged', 'Acknowledgement cleared'} <= {e['message'] for e in events}
+        st, hdrs, gz_snap = raw_get('/api/snapshot', **{'Accept-Encoding': 'gzip'})
+        assert st == 200 and hdrs.get('Cache-Control') == 'no-store' and hdrs.get('Content-Encoding') == 'gzip', hdrs
+        assert json.loads(gzip.decompress(gz_snap))['incidents']
         checks = {'ready': {'kind': 'tcp', 'host': '127.0.0.1', 'port': port}}
         assert request('/api/draft/test', 'POST', {'checks': checks}, **headers)['results']['ready']['healthy']
         original = request('/api/config')
@@ -125,6 +155,7 @@ machines:
                 'icon.upload', 'incident.acknowledge', 'incident.unacknowledge',
                 'config.machine.save', 'config.service.save', 'config.reload']
             assert reader.execute("SELECT count(*) FROM samples WHERE target LIKE 'draft/%'").fetchone() == (0,)
+        reader.close()
         messages = []
         started = Queue()
         gate = Event()
@@ -246,6 +277,8 @@ machines:
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)
+    assert daemon.returncode == 0, daemon.returncode
+    assert not (root / 'daemon.db-wal').exists() and not (root / 'daemon.db-shm').exists()
 
 
 def proxy(root):

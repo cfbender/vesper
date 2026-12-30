@@ -28,7 +28,23 @@ namespace native
     machines: Vec<WebMachine> = [], incidents: Vec<WebIncident> = [], notifications: Vec<WebChannel> = [],
 }
 
-priv fn web_check(mut db: bsqlite.Database, c: Config, now: i64) -> WebCheck needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+priv struct DeliveryCounts { total: i64, sent: i64, recovered: i64, failed_recovery: i64 }
+priv struct AlertSummary { event: str, accepted: i64 }
+priv struct OutageSpan { opened: str, resolved: str }
+priv struct EventEntry { at: i64, message: str }
+
+priv struct SnapshotIndex {
+    silences: Map<str, i64>,
+    stale: Set<str>,
+    open: Set<str>,
+    acks: Map<i64, i64>,
+    deliveries: Map<i64, DeliveryCounts>,
+    alerts: Map<i64, AlertSummary>,
+    events: Map<i64, Vec<EventEntry>>,
+    parents: Map<str, Vec<OutageSpan>>,
+}
+
+priv fn web_check_with(mut db: bsqlite.Database, c: Config, now: i64, is_stale: bool) -> WebCheck needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let view = WebCheck { id: c.key.clone(), name: c.name.clone(), kind: c.kind.clone(),
         policy: WebPolicy { interval_seconds: c.interval, timeout_seconds: c.timeout, failure_threshold: c.failures,
             recovery_threshold: c.recoveries, stale_after_seconds: c.stale } }
@@ -61,28 +77,32 @@ priv fn web_check(mut db: bsqlite.Database, c: Config, now: i64) -> WebCheck nee
             view.successes = 0
         }
     }
-    if view.health != "unknown" && !db.query_params("SELECT target FROM stale_checks WHERE target=?", key.view_of())?.is_empty() {
+    if view.health != "unknown" && is_stale {
         view.health = "stale"; view.message = "Waiting for fresh evidence"
     }
     if c.paused || !c.enabled { view.health = "paused" }
     move view
 }
 
+priv fn web_check(mut db: bsqlite.Database, c: Config, now: i64) -> WebCheck needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c.key)]
+    let is_stale = !db.query_params("SELECT target FROM stale_checks WHERE target=?", key.view_of())?.is_empty()
+    web_check_with(mut db, c, now, is_stale)?
+}
+
 priv fn web_rank(health: str) -> i64 {
     match health { "down" => 6, "recovering" => 5, "suspect" => 4, "stale" => 3, "unknown" => 2, "healthy" => 1, _ => 0 }
 }
 
-priv fn web_service(mut db: bsqlite.Database, service: Service, now: i64, open: bool) -> WebService
+priv fn web_service_indexed(mut db: bsqlite.Database, service: Service, now: i64, open: bool, idx: SnapshotIndex) -> WebService
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let c = service.checks[0]
     let view = WebService { id: service.id.clone(), name: service.service.clone(), icon: c.icon.clone(),
         description: c.description.clone(), paused: c.paused, maintenance: maintenance(c.windows, now) }
-    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id)]
-    let quiet = db.query_params("SELECT until_at FROM silences WHERE target=?", key.view_of())?
-    if !quiet.is_empty() && integer(quiet, 0, 0)? > now { view.silenced_until = .Some(stamp(integer(quiet, 0, 0)?)) }
+    if (try idx.silences.get(service.id)) is .Ok(until) && until > now { view.silenced_until = .Some(stamp(until)) }
     let stale = false
     for check in service.checks {
-        let item = web_check(mut db, check, now)?
+        let item = web_check_with(mut db, check, now, idx.stale.contains(check.key))?
         if item.health == "unknown" || item.health == "stale" { stale = true }
         if web_rank(item.health) > web_rank(view.health) { view.health = item.health.clone() }
         view.checks.push(move item)
@@ -95,34 +115,37 @@ priv fn web_service(mut db: bsqlite.Database, service: Service, now: i64, open: 
     move view
 }
 
-// Native outages store intervals rather than a parent ID. Look for overlap
-// even if the parent opened second or recovered before this snapshot.
-priv fn web_parent(mut db: bsqlite.Database, c: Config, mut incident: WebIncident)
+priv fn web_service(mut db: bsqlite.Database, service: Service, now: i64, open: bool) -> WebService
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
-    let earliest = ""
-    let recovered = ""
-    for id in c.depends {
-        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(incident.opened_at),
-            bsqlite.OwnedVal.text(incident.resolved_at ?? "9999")]
-        let rows = db.query_params("SELECT opened,resolved FROM outages WHERE target=? AND (resolved IS NULL OR resolved>=?) AND opened<=? ORDER BY id LIMIT 1", args.view_of())?
-        if rows.is_empty() { continue }
-        let start = string_cell(rows, 0, 0)?
-        if !earliest.is_empty() && start >= earliest { continue }
-        earliest = move start
-        incident.correlated_with = .Some(id.clone())
-        recovered = if rows.cell(0, 1) is .Some(.Text(stop)) { std.text.from_utf8_slice(stop)? } else { "" }
-        if earliest <= incident.opened_at { break }
-    }
-    if incident.correlated_with is .Some(parent) {
-        if earliest <= incident.opened_at {
-            incident.events[0].message = "Confirmed down. Dependency $parent is also down (correlation, not proven root cause)"
-        } else {
-            incident.events.push(WebEvent { at: move earliest, message: "Dependency $parent confirmed down (correlation, not proven root cause)" })
-        }
-        if !recovered.is_empty() && recovered < (incident.resolved_at ?? "9999") {
-            incident.events.push(WebEvent { at: move recovered, message: "Dependency $parent recovered" })
+    let silences = Map.new<str, i64>()
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(service.id)]
+    let quiet = db.query_params("SELECT until_at FROM silences WHERE target=?", key.view_of())?
+    if !quiet.is_empty() { silences.insert(service.id.clone(), integer(quiet, 0, 0)?) }
+    let stale = Set.new<str>()
+    for check in service.checks {
+        let ck: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(check.key)]
+        if !db.query_params("SELECT target FROM stale_checks WHERE target=?", ck.view_of())?.is_empty() {
+            let _ = stale.insert(check.key.clone())
         }
     }
+    let idx = SnapshotIndex { silences: move silences, stale: move stale, open: Set.new<str>(),
+        acks: Map.new<i64, i64>(), deliveries: Map.new<i64, DeliveryCounts>(),
+        alerts: Map.new<i64, AlertSummary>(), events: Map.new<i64, Vec<EventEntry>>(),
+        parents: Map.new<str, Vec<OutageSpan>>() }
+    web_service_indexed(mut db, service, now, open, idx)?
+}
+
+priv fn recovery_state_from(counts: Option<DeliveryCounts>, legacy: Option<AlertSummary>) -> str {
+    if counts is .Some(d) && d.total > 0 {
+        if d.sent == 0 { return "history only: the outage was never delivered" }
+        if d.failed_recovery > 0 { return "delivery failed" }
+        if d.sent == d.recovered { return "outage and recovery sent" }
+        return "recovery pending delivery"
+    }
+    let .Some(a) = legacy else { return "history only: the outage was never delivered" }
+    if a.accepted == 0 { return "delivery failed" }
+    if a.event == "Recovered" { return "outage and recovery sent" }
+    "recovery pending delivery"
 }
 
 priv fn recovery_state(mut db: bsqlite.Database, id: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
@@ -131,17 +154,41 @@ priv fn recovery_state(mut db: bsqlite.Database, id: i64) -> str needs { std.sys
         SELECT count(*),count(sent),count(recovered),count(CASE WHEN sent IS NOT NULL AND recovered IS NULL AND failed='Recovered' THEN 1 END)
         FROM deliveries WHERE outage=?
         """, key.view_of())?
-    if integer(marks, 0, 0)? == 0 {
-        let legacy = db.query_params("SELECT event,accepted FROM alerts WHERE outage=? AND port=0 ORDER BY rowid DESC LIMIT 1", key.view_of())?
-        if legacy.is_empty() { return "history only: the outage was never delivered" }
-        if integer(legacy, 0, 1)? == 0 { return "delivery failed" }
-        if string_cell(legacy, 0, 0)? == "Recovered" { return "outage and recovery sent" }
-    } else {
-        if integer(marks, 0, 1)? == 0 { return "history only: the outage was never delivered" }
-        if integer(marks, 0, 3)? > 0 { return "delivery failed" }
-        if integer(marks, 0, 1)? == integer(marks, 0, 2)? { return "outage and recovery sent" }
+    let counts = DeliveryCounts {
+        total: integer(marks, 0, 0)?, sent: integer(marks, 0, 1)?,
+        recovered: integer(marks, 0, 2)?, failed_recovery: integer(marks, 0, 3)?,
     }
-    "recovery pending delivery"
+    let legacy: Option<AlertSummary> = .None
+    if counts.total == 0 {
+        let rows = db.query_params("SELECT event,accepted FROM alerts WHERE outage=? AND port=0 ORDER BY rowid DESC LIMIT 1", key.view_of())?
+        if !rows.is_empty() {
+            legacy = .Some(AlertSummary { event: string_cell(rows, 0, 0)?, accepted: integer(rows, 0, 1)? })
+        }
+    }
+    recovery_state_from(.Some(counts), legacy)
+}
+
+priv fn web_delivery_indexed(c: Config, incident: WebIncident, now: i64, idx: SnapshotIndex) -> str {
+    if !c.notifications { return "notifications disabled for this service" }
+    if !c.channels.enabled { return "notifications not configured" }
+    let resolved = incident.resolved_at.is_some()
+    let counts = idx.deliveries.lookup(incident.id)
+    let alert = idx.alerts.lookup(incident.id)
+    if resolved {
+        let state = recovery_state_from(counts, alert)
+        if state != "recovery pending delivery" { return move state }
+    } else {
+        if alert is .Some(a) { return if a.accepted == 0 { "delivery failed" } else { "outage sent" } }
+    }
+    let prefix = if resolved { "recovery deferred" } else { "suppressed" }
+    if c.paused { return "$prefix: service is paused" }
+    if (try idx.silences.get(c.id)) is .Ok(until) && until > now { return "$prefix: silenced until ${stamp(until)}" }
+    if maintenance(c.windows, now) { return "$prefix: maintenance window" }
+    if resolved { return "recovery pending delivery" }
+    if incident.correlated_with is .Some(parent) && idx.open.contains(parent) {
+        return "held: dependency $parent"
+    }
+    "outage pending delivery"
 }
 
 priv fn web_delivery(mut db: bsqlite.Database, c: Config, incident: WebIncident, now: i64) -> str
@@ -173,8 +220,133 @@ priv fn web_delivery(mut db: bsqlite.Database, c: Config, incident: WebIncident,
     "outage pending delivery"
 }
 
-priv fn web_incidents(mut db: bsqlite.Database, services: Vec<Service>, rows: bsqlite.RowSet, now: i64, mut out: Vec<WebIncident>)
+// Native outages store intervals rather than a parent ID. Look for overlap
+// even if the parent opened second or recovered before this snapshot.
+priv fn web_parent_indexed(c: Config, mut incident: WebIncident, parents: Map<str, Vec<OutageSpan>>) {
+    let earliest = ""
+    let recovered = ""
+    let stop_bound = incident.resolved_at ?? "9999"
+    for id in c.depends {
+        let .Ok(spans) = (try parents.get(id)) else { continue }
+        for span in spans {
+            if !(span.resolved.is_empty() || span.resolved >= incident.opened_at) { continue }
+            if !(span.opened <= stop_bound) { continue }
+            if !earliest.is_empty() && span.opened >= earliest { break }
+            earliest = span.opened.clone()
+            incident.correlated_with = .Some(id.clone())
+            recovered = span.resolved.clone()
+            break
+        }
+        if !earliest.is_empty() && earliest <= incident.opened_at { break }
+    }
+    if incident.correlated_with is .Some(parent) {
+        if earliest <= incident.opened_at {
+            incident.events[0].message = "Confirmed down. Dependency $parent is also down (correlation, not proven root cause)"
+        } else {
+            incident.events.push(WebEvent { at: move earliest, message: "Dependency $parent confirmed down (correlation, not proven root cause)" })
+        }
+        if !recovered.is_empty() && recovered < (incident.resolved_at ?? "9999") {
+            incident.events.push(WebEvent { at: move recovered, message: "Dependency $parent recovered" })
+        }
+    }
+}
+
+priv fn load_snapshot_index(mut db: bsqlite.Database, services: Vec<Service>, active: bsqlite.RowSet, closed: bsqlite.RowSet) -> SnapshotIndex
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let silences = Map.new<str, i64>()
+    let srows = db.query("SELECT target,until_at FROM silences")?
+    for i in 0..srows.len() { silences.insert(string_cell(srows, i, 0)?, integer(srows, i, 1)?) }
+
+    let stale = Set.new<str>()
+    let strows = db.query("SELECT target FROM stale_checks")?
+    for i in 0..strows.len() { let _ = stale.insert(string_cell(strows, i, 0)?) }
+
+    let open = Set.new<str>()
+    let ids: Vec<str> = []
+    let seen_targets = Set.new<str>()
+    for i in 0..active.len() {
+        let id = integer(active, i, 0)?
+        let target = string_cell(active, i, 1)?
+        let _ = open.insert(target.clone())
+        let _ = seen_targets.insert(move target)
+        ids.push("$id")
+    }
+    for i in 0..closed.len() {
+        let id = integer(closed, i, 0)?
+        let _ = seen_targets.insert(string_cell(closed, i, 1)?)
+        ids.push("$id")
+    }
+
+    let acks = Map.new<i64, i64>()
+    let deliveries = Map.new<i64, DeliveryCounts>()
+    let alerts = Map.new<i64, AlertSummary>()
+    let events = Map.new<i64, Vec<EventEntry>>()
+    let parents = Map.new<str, Vec<OutageSpan>>()
+
+    if !ids.is_empty() {
+        let in_list = std.text.join(ids, ",")
+        let arows = db.query("SELECT outage,at FROM acknowledgements_at WHERE outage IN ($in_list)")?
+        for i in 0..arows.len() { acks.insert(integer(arows, i, 0)?, integer(arows, i, 1)?) }
+
+        let drows = db.query("""
+            SELECT outage,count(*),count(sent),count(recovered),
+                count(CASE WHEN sent IS NOT NULL AND recovered IS NULL AND failed='Recovered' THEN 1 END)
+            FROM deliveries WHERE outage IN ($in_list) GROUP BY outage
+            """)?
+        for i in 0..drows.len() {
+            deliveries.insert(integer(drows, i, 0)?, DeliveryCounts {
+                total: integer(drows, i, 1)?, sent: integer(drows, i, 2)?,
+                recovered: integer(drows, i, 3)?, failed_recovery: integer(drows, i, 4)?,
+            })
+        }
+
+        let lrows = db.query("SELECT outage,event,accepted FROM alerts WHERE port=0 AND outage IN ($in_list) ORDER BY rowid ASC")?
+        for i in 0..lrows.len() {
+            alerts.insert(integer(lrows, i, 0)?, AlertSummary { event: string_cell(lrows, i, 1)?, accepted: integer(lrows, i, 2)? })
+        }
+
+        let erows = db.query("SELECT outage,at,message FROM incident_events WHERE outage IN ($in_list) ORDER BY id DESC")?
+        for i in 0..erows.len() {
+            let oid = integer(erows, i, 0)?
+            let list = events.get(oid) ?? []
+            if list.len() < 100 {
+                list.push(EventEntry { at: integer(erows, i, 1)?, message: string_cell(erows, i, 2)? })
+                events.insert(oid, move list)
+            }
+        }
+
+        let parent_set = Set.new<str>()
+        let parent_params: Vec<bsqlite.OwnedVal> = []
+        let placeholders: Vec<str> = []
+        for service in services {
+            if !seen_targets.contains(service.id) { continue }
+            for dep in service.checks[0].depends {
+                if parent_set.contains(dep) { continue }
+                let _ = parent_set.insert(dep.clone())
+                parent_params.push(bsqlite.OwnedVal.text(dep))
+                placeholders.push("?")
+            }
+        }
+        if !parent_params.is_empty() {
+            let q = std.text.join(placeholders, ",")
+            let prows = db.query_params("SELECT target,opened,resolved FROM outages WHERE target IN ($q) ORDER BY id ASC", parent_params.view_of())?
+            for i in 0..prows.len() {
+                let target = string_cell(prows, i, 0)?
+                let opened = string_cell(prows, i, 1)?
+                let resolved = if prows.cell(i, 2) is .Some(.Text(stop)) { std.text.from_utf8_slice(stop)? } else { "" }
+                let list = parents.get(target) ?? []
+                list.push(OutageSpan { opened: move opened, resolved: move resolved })
+                parents.insert(move target, move list)
+            }
+        }
+    }
+
+    SnapshotIndex { silences: move silences, stale: move stale, open: move open, acks: move acks,
+        deliveries: move deliveries, alerts: move alerts, events: move events, parents: move parents }
+}
+
+priv fn web_incidents_indexed(services: Vec<Service>, service_map: Map<str, u64>, rows: bsqlite.RowSet, now: i64, idx: SnapshotIndex, mut out: Vec<WebIncident>)
+    fails { bsqlite.Error, std.Malformed } {
     for i in 0..rows.len() {
         let id = integer(rows, i, 0)?
         let target = string_cell(rows, i, 1)?
@@ -183,28 +355,28 @@ priv fn web_incidents(mut db: bsqlite.Database, services: Vec<Service>, rows: bs
         if rows.cell(i, 3) is .Some(.Text(stop)) { item.resolved_at = .Some(std.text.from_utf8_slice(stop)?) }
         item.events.push(WebEvent { at: item.opened_at.clone(), message: "Confirmed down" })
         let configured = false
-        for service in services {
-            if service.id != target { continue }
+        if (try service_map.get(target)) is .Ok(pos) {
             configured = true
+            let service = services[pos]
             let c = service.checks[0]
             item.service_name = service.service.clone()
-            web_parent(mut db, c, mut item)?
-            item.notification_state = web_delivery(mut db, c, item, now)?
-            break
+            web_parent_indexed(c, mut item, idx.parents)
+            item.notification_state = web_delivery_indexed(c, item, now, idx)
         }
-        if !configured && item.resolved_at.is_some() { item.notification_state = recovery_state(mut db, id)? }
-        let key: Vec<bsqlite.OwnedVal> = [.Int(id)]
-        let events = db.query_params("SELECT at,message FROM incident_events WHERE outage=? ORDER BY id DESC LIMIT 100", key.view_of())?
+        if !configured && item.resolved_at.is_some() {
+            item.notification_state = recovery_state_from(idx.deliveries.lookup(id), idx.alerts.lookup(id))
+        }
         let has_ack = false
-        for j in 0..events.len() {
-            let k = events.len() - 1 - j
-            let message = string_cell(events, k, 1)?
-            if message == "Acknowledged" { has_ack = true }
-            item.events.push(WebEvent { at: stamp(integer(events, k, 0)?), message: move message })
+        if (try idx.events.get(id)) is .Ok(events) {
+            for j in 0..events.len() {
+                let k = events.len() - 1 - j
+                let message = events[k].message.clone()
+                if message == "Acknowledged" { has_ack = true }
+                item.events.push(WebEvent { at: stamp(events[k].at), message: move message })
+            }
         }
-        let ack = db.query_params("SELECT at FROM acknowledgements_at WHERE outage=?", key.view_of())?
-        if !ack.is_empty() {
-            let at = stamp(integer(ack, 0, 0)?)
+        if (try idx.acks.get(id)) is .Ok(ack_at) {
+            let at = stamp(ack_at)
             item.acknowledged_at = .Some(at.clone())
             if !has_ack { item.events.push(WebEvent { at, message: "Acknowledged" }) }
         }
@@ -241,16 +413,14 @@ priv fn web_channels(mut db: bsqlite.Database, n: Notifications, now: i64) -> Ve
     move out
 }
 
-priv fn snapshot_data(services: Vec<Service>, path: str, now: i64, mut view: WebSnapshot) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    begin_store(mut db)?
+priv fn snapshot_data_db(mut db: bsqlite.Database, services: Vec<Service>, now: i64, mut view: WebSnapshot) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let active = db.query("SELECT id,target,opened,resolved FROM outages WHERE resolved IS NULL ORDER BY id DESC")?
     let closed = db.query("SELECT id,target,opened,resolved FROM outages WHERE resolved IS NOT NULL ORDER BY resolved DESC,id DESC LIMIT 100")?
-    web_incidents(mut db, services, active, now, mut view.incidents)?
-    web_incidents(mut db, services, closed, now, mut view.incidents)?
-    let open = Set.new<str>()
-    for i in 0..active.len() { let _ = open.insert(string_cell(active, i, 1)?) }
+    let idx = load_snapshot_index(mut db, services, active, closed)?
+    let service_map = Map.new<str, u64>()
+    for i in 0..services.len() { service_map.insert(services[i].id.clone(), i) }
+    web_incidents_indexed(services, service_map, active, now, idx, mut view.incidents)?
+    web_incidents_indexed(services, service_map, closed, now, idx, mut view.incidents)?
     if !services.is_empty() { view.notifications = web_channels(mut db, services[0].checks[0].channels, now)? }
     for service in services {
         let c = service.checks[0]
@@ -259,13 +429,20 @@ priv fn snapshot_data(services: Vec<Service>, path: str, now: i64, mut view: Web
             view.machines.push(WebMachine { id: parts[0].clone(), name: service.machine.clone(), site: c.site.clone(), description: c.machine_description.clone() })
         }
         let i = view.machines.len() - 1
-        let item = web_service(mut db, service, now, open.contains(service.id))?
+        let item = web_service_indexed(mut db, service, now, idx.open.contains(service.id), idx)?
         if web_rank(item.health) > web_rank(view.machines[i].health) { view.machines[i].health = item.health.clone() }
         view.machines[i].services.push(move item)
     }
-    let _ = db.exec("COMMIT")?
     for i in 0..view.machines.len() { view.machines[i].services.sort_by(|a, b| std.text.cmp(a.id, b.id)) }
     view.machines.sort_by(|a, b| std.text.cmp(a.id, b.id))
+}
+
+priv fn snapshot_data(services: Vec<Service>, path: str, now: i64, mut view: WebSnapshot) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_store(mut db)?
+    snapshot_data_db(mut db, services, now, mut view)?
+    let _ = db.exec("COMMIT")?
 }
 
 // The loader flattens split files. Look up only the defining relative path,
@@ -285,18 +462,52 @@ priv fn web_source(root: str, id: str) -> str needs { std.sys.Fs } {
     move dir
 }
 
+priv fn web_sources(filename: str, services: Vec<Service>) -> Map<str, str> needs { std.sys.Fs } {
+    let out = Map.new<str, str>()
+    let .Ok(info) = (try std.sys.Fs.lstat(filename)) else { return move out }
+    let parts = filename.split("/")
+    let single = parts[parts.len() - 1].clone()
+    for service in services {
+        let source = if info.kind is .Dir { web_source(filename, service.id) } else { single.clone() }
+        out.insert(service.id.clone(), move source)
+    }
+    move out
+}
+
+priv struct SnapshotInput {
+    services: Vec<Service>,
+    sources: Map<str, str>,
+    started: str,
+    revision: str,
+    error: str,
+    writable: bool,
+}
+
+priv fn web_snapshot_db(mut db: bsqlite.Database, input: SnapshotInput) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let data = WebSnapshot { generated_at: stamp(now), started_at: input.started.clone(), config_revision: input.revision.clone(), config_writable: input.writable }
+    if !input.error.is_empty() { data.config_error = .Some(input.error.clone()) }
+    snapshot_data_db(mut db, input.services, now, mut data) ?? return http.Response.status(500)
+    for i in 0..data.machines.len() {
+        for j in 0..data.machines[i].services.len() {
+            if (try input.sources.get(data.machines[i].services[j].id)) is .Ok(src) {
+                data.machines[i].services[j].source = src.clone()
+            }
+        }
+    }
+    http.Response.json(200, data)
+}
+
 priv fn web_snapshot(api: Api, path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.wall().ns / 1000000000
     let data = WebSnapshot { generated_at: stamp(now), started_at: api.started.clone(), config_revision: api.revision.clone(), config_writable: api.writable }
     if !api.error.is_empty() { data.config_error = .Some(api.error.clone()) }
     snapshot_data(api.services, path, now, mut data) ?? return http.Response.status(500)
-    if (try std.sys.Fs.lstat(api.filename)) is .Ok(info) {
-        let parts = api.filename.split("/")
-        for i in 0..data.machines.len() {
-            for j in 0..data.machines[i].services.len() {
-                let source = if info.kind is .Dir { web_source(api.filename, data.machines[i].services[j].id) }
-                    else { parts[parts.len() - 1].clone() }
-                data.machines[i].services[j].source = move source
+    let sources = web_sources(api.filename, api.services)
+    for i in 0..data.machines.len() {
+        for j in 0..data.machines[i].services.len() {
+            if (try sources.get(data.machines[i].services[j].id)) is .Ok(src) {
+                data.machines[i].services[j].source = src.clone()
             }
         }
     }

@@ -38,10 +38,8 @@ priv fn append_digest(mut db: bsqlite.Database, mut batch: Digest, alert: Alert,
 
 // Rebuild from current state on each pass. Never enqueue rendered messages:
 // an incident can resolve while a provider is rate-limited or unavailable.
-priv fn digest(path: str, round: NotificationRound, channel: NotificationChannel, now: i64) -> Digest
+priv fn digest_db(mut db: bsqlite.Database, round: NotificationRound, channel: NotificationChannel, now: i64) -> Digest
     needs { OpenSSL, std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
     let batch = Digest {}
     let recipient = recipient_key(channel)
     if !recipient_ready(mut db, recipient, now, round.services[0].checks[0].channels.revision)? { return move batch }
@@ -72,6 +70,13 @@ priv fn digest(path: str, round: NotificationRound, channel: NotificationChannel
     move batch
 }
 
+priv fn digest(path: str, round: NotificationRound, channel: NotificationChannel, now: i64) -> Digest
+    needs { OpenSSL, std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    digest_db(mut db, round, channel, now)?
+}
+
 priv fn digest_message(batch: Digest, dashboard_url: str, now: i64) -> NotificationMessage {
     let single = batch.alerts.len() == 1
     let id = if single { batch.alerts[0].outage } else { 0i64 }
@@ -80,7 +85,7 @@ priv fn digest_message(batch: Digest, dashboard_url: str, now: i64) -> Notificat
     NotificationMessage { title, link, id: "vesper", incident: id, at: stamp(now), status: if batch.down { "down" } else { "up" }, line: std.text.join(batch.lines, "\n") }
 }
 
-priv fn notification_loop(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<str>>, stop: std.sync.Channel<bool>)
+priv fn notification_loop(state: std.sync.Shared<std.sync.Mutex<Api>>, store: std.sync.Shared<std.sync.Mutex<Store>>, stop: std.sync.Channel<bool>)
     needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     while stop.recv_timeout(1000000000) is .Err(.Timeout) {
         let snapshot = std.sync.Shared.with_mutex<Api, Option<NotificationRound>>(state, |mut api: Api| -> Option<NotificationRound> {
@@ -93,15 +98,19 @@ priv fn notification_loop(state: std.sync.Shared<std.sync.Mutex<Api>>, store: st
             let .Some(values) = resolve_notification(original) else { continue }
             let channel = NotificationChannel { id: original.id.clone(), kind: original.kind.clone(), per_incident: original.per_incident, values: move values }
             let now = std.sys.Clock.wall().ns / 1000000000
-            let pending = std.sync.Shared.with_mutex<str, Option<Digest>>(store, |mut path: str| -> Option<Digest> { try digest(path, round, channel, now) })
+            let pending = std.sync.Shared.with_mutex<Store, Option<Digest>>(store, |mut s: Store| -> Option<Digest> {
+                store_read<Digest>(mut s, |mut db: bsqlite.Database| -> Option<Digest> { try digest_db(mut db, round, channel, now) })
+            })
             let .Some(batch) = move pending else { std.sys.Stdio.eprintln("Cannot read pending notifications"); continue }
             if batch.alerts.is_empty() { continue }
             let current = std.sync.Shared.with_mutex<Api, bool>(state, |mut api: Api| -> bool { api.pending.is_none() && api.revision == round.revision })
             if !current { break }
             let verdict = deliver_notification(settings, channel, digest_message(batch, settings.dashboard, now))
             let at = std.sys.Clock.wall().ns / 1000000000
-            let saved = std.sync.Shared.with_mutex<str, bool>(store, |mut path: str| -> bool {
-                (try save_digest(path, 0, batch.alerts, verdict, at, settings.revision)) is .Ok(_)
+            let saved = std.sync.Shared.with_mutex<Store, bool>(store, |mut s: Store| -> bool {
+                store_write<bool>(mut s, |mut db: bsqlite.Database| -> Option<bool> {
+                    try save_digest_db(mut db, 0, batch.alerts, verdict, at, settings.revision)
+                }).is_some()
             })
             if !saved { std.sys.Stdio.eprintln("Cannot persist notification result") }
         }
