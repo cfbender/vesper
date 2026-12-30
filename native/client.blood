@@ -1,0 +1,133 @@
+namespace native
+
+priv fn fetch_fleet(base: str) -> Option<Fleet> needs { http.Client } {
+    let request = http.ClientRequest.get("$base/native/v1/snapshot")
+    request.timeout.total_ms = 1500
+    let response = http.Client.execute(request) ?? return .None
+    if response.status != 200 { return .None }
+    let fleet = response.json<Fleet>() ?? return .None
+    let n = fleet.services.len()
+    if n == 0 || n != fleet.samples.len() || n != fleet.busy.len() { return .None }
+    for i in 0..n {
+        let checks = fleet.services[i].checks
+        if checks.is_empty() || checks.len() != fleet.samples[i].readings.len() || fleet.samples[i].silence > 9223372036 { return .None }
+        for j in 0..checks.len() {
+            let r = fleet.samples[i].readings[j]
+            if r.recent.len() != r.latency.len() || r.uptime.len() > 5 || r.at < 0 || r.at > 9223372036 || checks[j].stale > 4294967295 { return .None }
+        }
+    }
+    .Some(move fleet)
+}
+
+priv fn post_action(base: str, path: str) -> bool needs { http.Client } {
+    let request = http.ClientRequest.post("$base$path").with_header("X-Vesper-Client", "native") ?? return false
+    request.timeout.total_ms = 1500
+    let response = http.Client.execute(request) ?? return false
+    response.status == 202
+}
+
+priv struct Reply { fleet: Option<Fleet>, failed: bool, draft: Option<Preferences>, submitted: Option<str>, report: Option<Report> }
+
+priv fn poll_daemon(port: u16, commands: std.sync.Channel<ClientCommand>, updates: std.sync.Channel<Reply>) needs { http.Client, std.sys.Fs } {
+    let base = "http://127.0.0.1:$port"
+    let failed = false
+    let draft: Option<Preferences> = .None
+    let submitted: Option<str> = .None
+    let report: Option<Report> = .None
+    loop {
+        if updates.send(Reply { fleet: fetch_fleet(base), failed, draft: move draft, submitted: move submitted, report: move report }) is .Err(_) { break }
+        report = .None
+        failed = false
+        draft = .None
+        submitted = .None
+        match commands.recv_timeout(500000000) {
+            .Err(.Closed) => break
+            .Err(.Timeout) => continue
+            .Ok(.Control(path)) => failed = !post_action(base, path)
+            .Ok(.Load(id)) => { draft = load_preferences(base, id); failed = draft.is_none() }
+            .Ok(.Test(p)) => submitted = .Some(submit_preferences(base, p, true))
+            .Ok(.Save(p)) => submitted = .Some(submit_preferences(base, p, false))
+            .Ok(.Report(key)) => { report = load_report(base, key); failed = report.is_none() }
+            .Ok(.SendTest(id)) => submitted = .Some(send_test(base, id))
+            .Ok(.Icons(p)) => draft = .Some(open_picker(base, move p))
+            .Ok(.Upload(p)) => draft = .Some(upload_selected(base, move p))
+        }
+    }
+}
+
+priv fn apply_fleet(mut app: Dashboard, move fleet: Fleet) {
+    let selected = 0u64
+    let check = 0u64
+    if !app.configs.is_empty() {
+        let previous = app.configs[app.selected]
+        for i in 0..fleet.services.len() {
+            if fleet.services[i].id != previous.id { continue }
+            selected = i
+            for j in 0..fleet.services[i].checks.len() {
+                if fleet.services[i].checks[j].key == previous.checks[app.check].key { check = j }
+            }
+        }
+    }
+    app.selected = selected
+    app.writable = fleet.writable
+    app.check = check
+    if app.page * 6 >= fleet.services.len() { app.page = 0 }
+    app.configs = move fleet.services
+    app.samples = move fleet.samples
+    app.busy = move fleet.busy
+    app.actions = []
+    for i in 0..app.configs.len() { app.actions.push([]) }
+    app.offline = false
+}
+
+priv fn client(port: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.WindowHost } {
+    let window = ui.Window.open(760.0, 650.0, "Vesper", .Dark, .Standard {})
+    if !window.is_open() { std.sys.Stdio.eprintln("Could not open native window"); return 2 }
+    defer window.close()
+    let scene = ui.Scene.new<Msg>(760.0, 650.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let app = Dashboard { configs: [], samples: [], busy: [], actions: [], remote: true }
+    let commands = std.sync.Channel.new<ClientCommand>(16)
+    let updates = std.sync.Channel.new<Reply>(1)
+    scope {
+        let task = fork { poll_daemon(port, commands, updates) }
+        loop {
+            while updates.try_recv() is .Ok(update) {
+                if update.failed { app.error_until = app.now + 5; app.loading = false }
+                if update.report.is_some() { app.report = move update.report; app.loading = false }
+                if update.submitted is .Some(note) && app.report.is_some() { app.notice = note.clone(); app.loading = false }
+                if update.draft.is_some() { app.editing = move update.draft; app.loading = false }
+                if update.submitted is .Some(note) && app.editing is .Some(p) {
+                    let draft = p.clone()
+                    draft.busy = false
+                    draft.note = note.clone()
+                    app.editing = if note.is_empty() { .None } else { .Some(move draft) }
+                }
+                match move update.fleet {
+                    .Some(fleet) => apply_fleet(mut app, move fleet)
+                    .None => app.offline = true
+                }
+                scene.pending = .Rebuild(.Msg)
+            }
+            if !frame(mut app, mut scene, mut window, mut events) { break }
+            if app.command is .Some(command) {
+                if commands.try_send(command.clone()) is .Err(_) { app.loading = false; app.error_until = app.now + 5 }
+                app.command = .None
+            }
+            for i in 0..app.actions.len() {
+                for action in app.actions[i] {
+                    if commands.try_send(.Control(action_path(app.configs[i].id, action))) is .Err(_) {
+                        app.error_until = app.now + 5
+                    }
+                }
+                app.actions[i] = []
+            }
+        }
+        commands.close()
+        updates.close()
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move updates)
+    0
+}

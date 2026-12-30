@@ -21,6 +21,7 @@
 set -euo pipefail
 
 image=${1:-vesper:smoke}
+db_file=${2:-vesper.db}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 curl_image=${CURL_IMAGE:-curlimages/curl:8.11.1}
 origin=https://status.example.test
@@ -204,7 +205,7 @@ expect "effective capabilities" 0000000000000000 "$(docker exec "$run_id" awk '/
 expect "no_new_privs" 1 "$(docker exec "$run_id" awk '/^NoNewPrivs:/ {print $2}' /proc/1/status)"
 docker exec "$run_id" sh -c ': >/probe' 2>/dev/null && fail "root filesystem is writable" || pass "root filesystem is read-only"
 docker exec "$run_id" sh -c ': >/config/probe' 2>/dev/null && fail "/config is writable" || pass "/config is read-only"
-docker exec "$run_id" test -s /data/vesper.db && pass "/data/vesper.db exists" || fail "/data/vesper.db missing"
+docker exec "$run_id" test -s "/data/$db_file" && pass "/data/$db_file exists" || fail "/data/$db_file missing"
 expect "published ports" "map[]" "$(docker inspect -f '{{.HostConfig.PortBindings}}' "$run_id")"
 
 # Restart keeps state; stop is prompt.

@@ -1,0 +1,117 @@
+namespace dashboard
+
+priv fn incident_tag(tone: str, label: str) -> str {
+    "<span class='tag $tone'>${dot(tone, 10)}$label</span>"
+}
+
+priv fn incident_state(i: Incident, live: bool) -> str {
+    let label = if i.resolved_at != 0 { "Resolved" } else if i.acknowledged_at != 0 { "Acknowledged" } else { "Open" }
+    if !live { return incident_tag("stale", "$label (last known)") }
+    let tone = if i.resolved_at != 0 { "good" } else if i.acknowledged_at != 0 { "warn" } else { "bad" }
+    incident_tag(tone, label)
+}
+
+priv fn incident_list_row(v: View, i: Incident) -> str {
+    let out = "<a class='rowlink incident-row' href='#/incidents/${i.id}'><span class='row-main'><strong>${esc(i.service_name)}</strong><small>"
+    let machine = i.service_id.split("/")
+    for m in v.machines {
+        if m.id == machine[0] { out.push("${esc(m.name)} · ") }
+    }
+    if i.resolved_at == 0 {
+        out.push("open since ${clock(i.opened_at)} (${ago(i.opened_at, v.now)})")
+    } else {
+        out.push("resolved ${clock(i.resolved_at)}")
+    }
+    if i.correlated_with is .Some(id) { out.push(" · correlated with ${esc(id)}") }
+    out.push("</small></span><span class='row-side'>${incident_state(i, v.live)}<small>${esc(i.notification_state)}</small></span></a>")
+    out
+}
+
+priv fn incidents_page(v: View) -> str {
+    if v.route.starts_with("/incidents/") {
+        let id = v.route[11..v.route.len()].clone()
+        let crumbs = "<nav class='crumbs' aria-label='Breadcrumb'><ol><li><a href='#/incidents'>Incidents</a></li><li><span aria-current='page'>#${esc(id)}</span></li></ol></nav>"
+        for i in v.incidents {
+            if "${i.id}" == id { return "$crumbs${incident_detail(v, i)}" }
+        }
+        return "$crumbs<div class='heading'><h1 tabindex='-1'>Incident not found</h1></div><div class='notice neutral'><p>Incident #${esc(id)} is not in the current snapshot.</p></div>"
+    }
+    let resolved = v.route == "/incidents?filter=resolved"
+    let all = v.route == "/incidents?filter=all"
+    let open = !resolved && !all
+    let out = "<div class='heading'><div class='heading-main'><div><h1 tabindex='-1'>Incidents</h1><p class='sub'>One incident per service outage. Incident state and notification state are tracked separately.</p></div></div></div>"
+    out.push("<div class='segmented' role='group' aria-label='Show incidents'>")
+    out.push("<button data-action='filter' data-filter='open' aria-pressed='$open'>Open</button>")
+    out.push("<button data-action='filter' data-filter='resolved' aria-pressed='$resolved'>Resolved</button>")
+    out.push("<button data-action='filter' data-filter='all' aria-pressed='$all'>All</button></div>")
+    if !v.live { out.push("<p class='note'>Disconnected: this is the incident list from the last snapshot.</p>") }
+    out.push("<div class='list'>")
+    let empty = true
+    for i in v.incidents {
+        if all || (resolved == (i.resolved_at != 0)) {
+            out.push(incident_list_row(v, i))
+            empty = false
+        }
+    }
+    if empty {
+        let note = if open { "No open incidents." } else { "No incidents to show." }
+        out.push("<p class='note'>$note Resolved incidents stay in history.</p>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn incident_detail(v: View, i: Incident) -> str {
+    let parts = i.service_id.split("/")
+    let machine = esc(parts[0])
+    let found = false
+    let until: i64 = 0
+    for m in v.machines {
+        if m.id == parts[0] {
+            machine = esc(m.name)
+            for s in m.services {
+                if s.id == i.service_id || (parts.len() > 1 && s.id == parts[1]) {
+                    found = true
+                    until = s.silenced_until
+                }
+            }
+        }
+    }
+    let open = i.resolved_at == 0
+    let silenced = until > v.now
+    let name = esc(i.service_name)
+    let title = if open { "incident is open" } else { "incident resolved" }
+    let out = "<div class='heading'><div class='heading-main'><div><h1 tabindex='-1'>$name $title</h1>"
+    out.push("<p class='sub'>$machine · incident #${i.id} · opened ${clock(i.opened_at)}</p></div></div><div class='heading-aside'>${incident_state(i, v.live)}</div></div>")
+    out.push("<dl class='factgrid'><div><dt>Opened</dt><dd>${clock(i.opened_at)}</dd></div>")
+    if open {
+        out.push("<div><dt>Duration so far</dt><dd>${duration((v.now - i.opened_at) / 1000)}</dd></div>")
+    } else {
+        out.push("<div><dt>Resolved</dt><dd>${clock(i.resolved_at)} · lasted ${duration((i.resolved_at - i.opened_at) / 1000)}</dd></div>")
+    }
+    let ack = if i.acknowledged_at == 0 { "No" } else { clock(i.acknowledged_at) }
+    out.push("<div><dt>Acknowledged</dt><dd>$ack</dd></div><div><dt>Notifications</dt><dd>${esc(i.notification_state)}")
+    if silenced { out.push(" · silenced until ${clock(until)}") }
+    out.push("</dd></div>")
+    if i.correlated_with is .Some(id) {
+        out.push("<div><dt>Correlated with</dt><dd><a href='#/services/${esc(id)}'>${esc(id)}</a> <small class='muted'>(dependency failure; not a confirmed root cause)</small></dd></div>")
+    }
+    out.push("</dl><section aria-labelledby='timeline-title'><h2 id='timeline-title'>Timeline</h2><ol class='timeline'>")
+    for e in i.events { out.push("<li>${clock(e.at)}<span class='evidence'>${esc(e.message)}</span></li>") }
+    if i.events.is_empty() { out.push("<li>No events recorded.</li>") }
+    out.push("</ol></section><div class='actions'>")
+    let service = esc(i.service_id)
+    if open {
+        let disabled = if v.busy || !v.live { " disabled" } else { "" }
+        let label = if i.acknowledged_at == 0 { "Acknowledge" } else { "Undo acknowledge" }
+        out.push("<button class='btn primary' data-action='acknowledge' data-id='${i.id}' data-value='${i.acknowledged_at == 0}'$disabled>$label</button>")
+        if found {
+            let silence = if silenced { "Resume notifications" } else { "Silence service for 1 hour" }
+            let action = if silenced { "resume" } else { "silence" }
+            out.push("<button class='btn' data-action='$action' data-service='$service'$disabled>$silence</button>")
+        }
+    }
+    if found { out.push("<a class='btn' href='#/services/$service'>Inspect $name</a>") }
+    out.push("</div><p class='note'>Acknowledging records awareness. Silencing pauses notifications. Neither changes health; only recovery closes the incident. Last updated ${ago(v.generated_at, v.now)}.</p>")
+    out
+}

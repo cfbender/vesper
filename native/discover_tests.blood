@@ -1,0 +1,63 @@
+namespace native
+
+test "discovery only trusts own configuration and hand-written overrides win" {
+    provide { OpenSSL } {
+        let id = "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f"
+        assert docker_identity("1 0 0:31 /containers/$id/hosts /etc/hosts rw", "") == id
+        assert docker_identity("1 0 0:31 /containers/$id/data /data rw", "abcdef123456") == "abcdef123456"
+        let containers = docker_decode(r#"[{"Id":"abcdef123456aa","Labels":{"vesper.network.allowed_cidrs":"10.0.0.0/8, 192.168.1.0/24","vesper.network.max_response_bytes":"2048"}},{"Id":"other","Labels":{"vesper.network.allowed_cidrs":"0.0.0.0/0"}}]"#)?
+        let report = DiscoveryReport {}
+        let found = docker_labels(containers, "lab", "abcdef123456", mut report)
+        assert report.warnings.len() == 1 && report.errors.is_empty()
+        let snap = DiscoverySnapshot {}
+        let changes: Vec<DiscoveryChange> = []
+        discovery_settings(snap, found.labels.get("")?, mut changes, mut report)?
+        assert changes.len() == 1 && !changes[0].body.contains("0.0.0.0/0")
+        snap.files.insert("_labels.yaml", changes[0].body.clone())
+        snap.files.insert("_index.yaml", "network: {max_response_bytes: 4096}\n")
+        let exported = discovery_yaml(discovery_merge(snap.files)?)?
+        assert exported.contains("max_response_bytes: 4096") && exported.contains("192.168.1.0/24")
+        discovery_validate(snap.files)?
+    }
+}
+
+test "discovery isolates broken services and retries valid dependencies" {
+    provide { OpenSSL } {
+        let containers = docker_decode(r#"[{"Id":"1","Labels":{"vesper.alpha.depends_on":"lab/zeta","vesper.zeta.checks.web.url":"http://10.0.0.4/","vesper.bad.depends_on":"lab/nothing","vesper.far.checks.web.url":"http://10.0.0.4/","vesper.far.checks.web.timeout_seconds":"999"}}]"#)?
+        let report = DiscoveryReport {}
+        let found = docker_labels(containers, "lab", "", mut report)
+        let snap = DiscoverySnapshot {}
+        let changes: Vec<DiscoveryChange> = []
+        let source = DockerSource { machine: "lab", endpoint: "", grants: Set.new<str>() }
+        discovery_plan(snap, source, .Some(move found), 100, 60, mut changes, mut report)?
+        let accepted = discovery_accept(snap, changes, mut report)?
+        assert accepted.len() == 2 && report.errors.len() == 2
+        assert changes[accepted[0]].id == "lab/zeta" && changes[accepted[1]].id == "lab/alpha"
+    }
+}
+
+test "discovery refuses incomplete responses and edited markers" {
+    provide { OpenSSL } {
+        let truncated: Option<str> = try docker_http("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[]")
+        assert truncated.is_none()
+        let trailing: Option<Vec<DockerContainer>> = try docker_decode("[]x")
+        assert trailing.is_none()
+        let body = discovery_render("m", "name: Web\n", .Some(1700000000))
+        let owner = discovery_owner(body)
+        assert owner.managed && (owner.since ?? 0) == 1700000000
+        assert discovery_owner("$body# manual change\n").edited
+        assert !discovery_owner("name: Web\n$body").managed
+    }
+}
+
+test "discovery snapshot merges split files without coercing strings or resolving secrets" {
+    let files = Map.new<str, str>()
+    files.insert("machines/lab/_index.yaml", "name: '1984'\n")
+    files.insert("machines/lab/services/app/_index.yaml", "notifications: false\n")
+    files.insert("machines/lab/services/app/checks/web.yaml", "url: http://10.0.0.2/\nheaders: {Authorization: {env: ADMIN_TOKEN}}\n")
+    let merged = discovery_merge(files)?
+    assert merged.get("machines.lab.name")? == "\"1984\""
+    assert merged.get("machines.lab.services.app.notifications")? == "false"
+    assert merged.get("machines.lab.services.app.checks.web.headers.Authorization.env")? == "\"ADMIN_TOKEN\""
+    discovery_validate(files)?
+}

@@ -1,0 +1,77 @@
+namespace native
+
+priv fn open_picker(base: str, move draft: Preferences) -> Preferences needs { http.Client } {
+    draft.busy = false
+    draft.picker = true
+    draft.offset = 0
+    draft.note = "Could not load icon catalog"
+    let response = http.Client.execute(http.ClientRequest.get("$base/api/icons")) ?? return move draft
+    let catalog = response.json<IconCatalog>() ?? return move draft
+    draft.icons = move catalog.icons
+    draft.note = ""
+    move draft
+}
+
+priv fn upload_selected(base: str, move draft: Preferences) -> Preferences needs { http.Client, std.sys.Fs } {
+    draft.busy = false
+    draft.note = "Choose a regular image file up to 2 MiB."
+    let image = std.sys.Fs.read_regular_bounded_nofollow(draft.file, 2097152) ?? return move draft
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"--VesperIcon\r\nContent-Disposition: form-data; name=\"file\"; filename=\"icon\"\r\n\r\n")
+    body.push_bytes(image.view_of())
+    body.push_bytes(b"\r\n--VesperIcon--\r\n")
+    draft.note = "Could not upload image"
+    let csrf = http.Client.execute(http.ClientRequest.get("$base/api/csrf")) ?? return move draft
+    let auth = csrf.json<Csrf>() ?? return move draft
+    let request = http.ClientRequest.post("$base/api/icons").with_bytes_body(body.into_vec())
+    request.headers.set("Content-Type", "multipart/form-data; boundary=VesperIcon") ?? return move draft
+    request.headers.set("Origin", base) ?? return move draft
+    request.headers.set("X-Vesper-CSRF", auth.token) ?? return move draft
+    let response = http.Client.execute(request) ?? return move draft
+    if response.status != 200 {
+        if (try response.json<IconError>()) is .Ok(error) { draft.note = error.error.clone() }
+        return move draft
+    }
+    let receipt = response.json<IconReceipt>() ?? return move draft
+    draft.icon = move receipt.id
+    draft.dirty = true; draft.picker = false; draft.file = ""
+    draft.note = "Icon uploaded. Save the service to use it."
+    move draft
+}
+
+priv fn draw_picker(mut v: ui.View<Msg>, p: Preferences, action: ui.StyleId, input: ui.StyleId, hint: ui.StyleId) {
+    let matches: Vec<u64> = []
+    let query = std.text.ascii_lower_str(p.search)
+    for i in 0..p.icons.len() {
+        let item = p.icons[i]
+        if query.is_empty() || std.text.ascii_lower_str("${item.name} ${item.id}").contains(query) { matches.push(i) }
+    }
+    let end = std.num.min<u64>(p.offset + 14, matches.len())
+    v.row("header", ui.Box { gap: 12.0 }) { mut v =>
+        v.field("search", "Search icons by name or ID", p.search, ui.FieldSpec { style: input, h: .fixed(40.0) }, |move val| Msg.Search(move val))
+        v.button_box("back", "Back", .fixed(100.0), .fixed(40.0), action, Msg.Cancel)
+    }
+    let i = p.offset
+    while i < end {
+        v.row("pair$i", ui.Box { gap: 12.0 }) { mut v =>
+            for j in i..std.num.min<u64>(i + 2, end) {
+                let item = p.icons[matches[j]]
+                let name = if item.id.starts_with("upload:") && item.id.len() == 75 && valid_upload_name(item.id[7..]) { "Uploaded · ${item.id[7..19]}" } else { item.name.clone() }
+                v.button_box("icon$j", name, .Fill, .fixed(38.0), action, Msg.Edit(2, item.id.clone()))
+            }
+        }
+        i += 2
+    }
+    v.row("paging", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text("total", if end == 0 { "No matching icons" } else { "${p.offset + 1}–$end of ${matches.len()}" }, hint)
+        v.spacer("gap", .Fill, .Hug)
+        if p.offset > 0 { v.button_box("prev", "Previous", .fixed(100.0), .fixed(36.0), action, Msg.IconPage(p.offset - 14)) }
+        if end < matches.len() { v.button_box("next", "Next", .fixed(100.0), .fixed(36.0), action, Msg.IconPage(end)) }
+    }
+    v.spacer("space", .Fill, .Fill)
+    v.text("note", if p.busy { "Uploading…" } else if p.note.is_empty() { "Upload a local PNG, JPEG or WebP to the daemon · 2 MiB maximum" } else { p.note.clone() }, hint)
+    v.row("file", ui.Box { gap: 12.0 }) { mut v =>
+        v.field("path", "Local file path", p.file, ui.FieldSpec { style: input, h: .fixed(40.0) }, |move val| Msg.File(move val))
+        if !p.file.is_empty() && !p.busy { v.button_box("send", "Upload", .fixed(100.0), .fixed(40.0), action, Msg.Upload) }
+    }
+}

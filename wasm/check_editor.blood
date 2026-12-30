@@ -1,0 +1,156 @@
+namespace dashboard
+
+@derive(std.Json) priv struct EditSecret { env: Option<str> = .None, file: Option<str> = .None }
+@derive(std.Json) priv struct EditHeader { key: str, name: str, ref: EditSecret }
+@derive(std.Json) priv struct EditProbe { healthy: bool, latency_ms: i64, message: str }
+@derive(std.Json) priv struct EditTest {
+    busy: bool, at: i64, edited: bool, error: str, result: Option<EditProbe> = .None,
+}
+@derive(std.Json) priv struct EditCheckFields {
+    kind: str, name: str, enabled: bool, url: Option<str> = .None, host: Option<str> = .None,
+    port: Option<i64> = .None, expected_status: Option<i64> = .None, body_contains: Option<str> = .None,
+    follow_redirects: bool, token: Option<EditSecret> = .None,
+    expected_interval_seconds: Option<i64> = .None, grace_seconds: Option<i64> = .None,
+    interval_seconds: Option<i64> = .None, timeout_seconds: Option<i64> = .None,
+    failure_threshold: Option<i64> = .None, recovery_threshold: Option<i64> = .None,
+    stale_after_seconds: Option<i64> = .None,
+}
+@derive(std.Json) priv struct EditCheck {
+    key: str, id: str, isNew: bool, check: EditCheckFields, headers: Vec<EditHeader>, r#test: Option<EditTest> = .None,
+}
+
+priv fn check_number(key: str, label: str, value: Option<i64>, placeholder: str, hint: str, error: str) -> str {
+    let text = ""
+    if value is .Some(n) { text = "$n" }
+    edit_field(key, label, text, placeholder, hint, "inputmode='numeric' pattern='[0-9]*'", error)
+}
+
+priv fn check_option(value: str, label: str, selected: bool) -> str {
+    let attr = if selected { " selected" } else { "" }
+    "<option value='$value'$attr>$label</option>"
+}
+
+priv fn check_secret(key: str, label: str, secret: EditSecret, error: str) -> str {
+    let file = secret.file.is_some()
+    let value = esc(secret.file ?? secret.env ?? "")
+    let description = if file { "file name" } else { "variable name" }
+    let placeholder = if file { "filename" } else { "VARIABLE_NAME" }
+    let invalid = if error != "" { " invalid" } else { "" }
+    let aria = if error != "" { " aria-invalid='true' aria-describedby='${key}-error'" } else { "" }
+    let title = esc(label)
+    let out = "<fieldset class='secret-ref$invalid'><legend>$title</legend><div class='secret-row'>"
+    out.push("<label class='sr' for='${key}.source'>$title source</label><select id='${key}.source' name='${key}.source'>")
+    out.push(check_option("env", "Environment variable", !file))
+    out.push(check_option("file", "Secrets file", file))
+    out.push("</select><label class='sr' for='${key}.value'>$title $description</label>")
+    out.push("<input id='${key}.value' name='${key}.value' value='$value' spellcheck='false' autocomplete='off' placeholder='$placeholder'$aria></div>")
+    if error != "" { out.push("<p class='field-error' id='${key}-error'>${esc(error)}</p>") }
+    out.push("</fieldset>")
+    out
+}
+
+priv fn check_headers(headers: Vec<EditHeader>, index: u64, errors: Map<str, str>, prefix: str) -> str {
+    let out = "<fieldset class='subgroup'><legend>Request headers</legend><p class='hint'>Values are secret references, never literal credentials.</p>"
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let key = "checks.${index}.headers.$i"
+        let title = if h.name == "" { "Header" } else { h.name.clone() }
+        out.push("<div class='header-row' data-key='${esc(h.key)}'>")
+        out.push(edit_field("${key}.name", "Header name", h.name, "Authorization", "", "", errors.get("${prefix}header:${h.key}") ?? ""))
+        out.push(check_secret("${key}.ref", "$title value", h.ref, ""))
+        out.push("<button type='button' class='btn small' data-edit='remove-header' data-index='$index' data-header='$i'>Remove header</button></div>")
+    }
+    out.push("<button type='button' class='btn small' data-edit='add-header' data-index='$index'>Add header</button></fieldset>")
+    out
+}
+
+priv fn check_overrides(k: EditCheckFields, defaults: Policy, key: str, errors: Map<str, str>, prefix: str) -> str {
+    let count: i64 = 0
+    let fields = ""
+    for (name, label, value, inherited) in [
+        ("interval_seconds", "Interval (s)", k.interval_seconds, defaults.interval_seconds),
+        ("timeout_seconds", "Timeout (s)", k.timeout_seconds, defaults.timeout_seconds),
+        ("failure_threshold", "Failures to Down", k.failure_threshold, defaults.failure_threshold),
+        ("recovery_threshold", "Passes to recover", k.recovery_threshold, defaults.recovery_threshold),
+        ("stale_after_seconds", "Stale after (s)", k.stale_after_seconds, defaults.stale_after_seconds),
+    ] {
+        if value.is_some() { count += 1 }
+        fields.push(check_number("${key}.$name", label, value, "Inherited: $inherited", "", errors.get("$prefix$name") ?? ""))
+    }
+    let open = if count > 0 { " open" } else { "" }
+    let summary = match count { 0 => "inherits defaults", 1 => "1 override", _ => "$count overrides" }
+    let out = "<details class='subgroup'$open><summary>Policy ($summary)</summary>"
+    out.push("<p class='hint'>Leave empty to inherit the configured default shown as the placeholder.</p><div class='grid3'>$fields</div></details>")
+    out
+}
+
+priv fn check_actions(index: u64, state: Option<EditTest>) -> str {
+    let busy = false
+    let result = ""
+    if state is .Some(t) {
+        busy = t.busy
+        if !busy && (t.result.is_some() || t.error != "") {
+            let tag = incident_tag("bad", "Test request failed")
+            let evidence = esc(t.error)
+            if t.result is .Some(r) {
+                let tone = if r.healthy { "good" } else { "bad" }
+                let status = if r.healthy { "Passed" } else { "Failed" }
+                tag = incident_tag(tone, "$status · ${r.latency_ms} ms")
+                evidence = esc(r.message)
+            }
+            let edited = if t.edited { " · edited since" } else { "" }
+            result = "<div class='test-result'>$tag<span class='evidence'>$evidence</span><small class='muted'>Draft test at ${clock(t.at)}$edited</small></div>"
+        }
+    }
+    let disabled = if busy { " disabled" } else { "" }
+    let label = if busy { "Testing…" } else { "Test this check" }
+    let out = "<div class='actions'><button type='button' class='btn' data-edit='test' data-index='$index'$disabled>$label</button>"
+    out.push("<button type='button' class='btn danger' data-edit='remove-check' data-index='$index'>Remove check</button></div><div aria-live='polite'>$result</div>")
+    out
+}
+
+priv fn check_editor(c: EditCheck, index: u64, defaults: Policy, errors: Map<str, str>, path: str) -> str {
+    let k = c.check
+    let key = "checks.${index}.check"
+    let prefix = "check:${c.key}:"
+    let title = if k.name != "" { esc(k.name) } else if c.id != "" { esc(c.id) } else { "Check ${index + 1}" }
+    let kind = match k.kind { "http" => "HTTP", "tcp" => "TCP", _ => "Push" }
+    let out = "<fieldset class='card check-editor' data-key='${esc(c.key)}'><legend>$title <span class='pill'>$kind</span></legend><div class='grid2'>"
+    let hint = if c.isNew { "Path segment, e.g. web or api" } else { "Existing IDs are fixed so history is kept" }
+    let disabled = if c.isNew { "" } else { "disabled" }
+    out.push(edit_field("checks.${index}.id", "Check ID", c.id, "", hint, disabled, errors.get("${prefix}id") ?? ""))
+    out.push(edit_field("${key}.name", "Display name", k.name, "Optional", "", "", ""))
+    out.push("<div class='field'><label for='${key}.kind'>Check type</label><select id='${key}.kind' name='${key}.kind'>")
+    out.push(check_option("http", "HTTP(S) request", k.kind == "http"))
+    out.push(check_option("tcp", "TCP connect", k.kind == "tcp"))
+    out.push(check_option("push", "Push heartbeat", k.kind == "push"))
+    out.push("</select></div>")
+    out.push(edit_toggle("${key}.enabled", "Enabled", k.enabled, "Disabled checks are kept in configuration but never run."))
+    out.push("</div>")
+    if k.kind == "http" {
+        out.push(edit_field("${key}.url", "URL", k.url ?? "", "https://jelly.lan:8096/health", "", "type='url'", errors.get("${prefix}url") ?? ""))
+        out.push("<div class='grid2'>")
+        out.push(check_number("${key}.expected_status", "Expected status", k.expected_status, "", "", errors.get("${prefix}expected_status") ?? ""))
+        out.push(edit_field("${key}.body_contains", "Body must contain", k.body_contains ?? "", "Optional text", "Matched as plain text; responses are never displayed.", "", ""))
+        out.push("</div>")
+        out.push(edit_toggle("${key}.follow_redirects", "Follow redirects", k.follow_redirects, "Off by default. Secrets are never forwarded to another origin."))
+        out.push(check_headers(c.headers, index, errors, prefix))
+    } else if k.kind == "tcp" {
+        out.push("<div class='grid2'>")
+        out.push(edit_field("${key}.host", "Host", k.host ?? "", "192.168.1.20", "", "", errors.get("${prefix}host") ?? ""))
+        out.push(check_number("${key}.port", "Port", k.port, "", "", errors.get("${prefix}port") ?? ""))
+        out.push("</div>")
+    } else if k.kind == "push" {
+        out.push("<div class='grid2'>")
+        out.push(check_number("${key}.expected_interval_seconds", "Expected every (s)", k.expected_interval_seconds, "", "", errors.get("${prefix}expected_interval_seconds") ?? ""))
+        out.push(check_number("${key}.grace_seconds", "Grace (s)", k.grace_seconds, "", "A missed heartbeat plus grace opens an incident.", errors.get("${prefix}grace_seconds") ?? ""))
+        out.push("</div>")
+        out.push(check_secret("${key}.token", "Producer token", k.token ?? EditSecret {}, errors.get("${prefix}token") ?? ""))
+        if k.token.is_some() { out.push("<button type='button' class='btn small' data-edit='remove-token' data-index='$index'>Remove token</button>") }
+        out.push("<p class='hint'>The producer sends <code>POST $path</code> with <code>Authorization: Bearer &lt;token&gt;</code> and <code>{\"healthy\": true}</code>. Vesper cannot run push checks itself.</p>")
+    }
+    out.push(check_overrides(k, defaults, key, errors, prefix))
+    out.push(check_actions(index, c.r#test))
+    out.push("</fieldset>")
+    out
+}

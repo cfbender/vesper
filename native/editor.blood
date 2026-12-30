@@ -1,0 +1,126 @@
+namespace native
+
+@derive(std.Json) priv struct EditorError { error: str }
+@derive(std.Json) priv struct EditorSaved { revision: str, message: str = "Configuration saved" }
+
+priv fn editor_get(source: str, filename: str, version: str, writable: bool) -> str
+    needs { std.sys.Fs } fails { InvalidConfig, std.sys.IoError, std.Malformed }
+{
+    let d = editor_doc(source)?
+    let root = d.root_id() ?? fail InvalidConfig {}
+    let machines = editor_value(d, field(d, root, "machines")?, "machines", false, false)?
+    let channels = editor_channels(d, root)?
+    let tree = DiscoverySnapshot {}
+    let (_, name) = editor_file_parts(filename)
+    if std.sys.Fs.lstat(filename)?.kind is .Dir {
+        let fd = std.sys.Fs.open(filename, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        discovery_snapshot(fd, "", 0, mut tree)?
+        name = ""
+    }
+    let sources = Map.new<str, str>()
+    editor_sources(d, root, tree, name, "", 0, mut sources)?
+    let reason = if writable { "null" } else { "\"VESPER_CONFIG_READ_ONLY is true\"" }
+    let json = "{\"revision\":${std.json.encode(version)},\"writable\":${std.json.encode(writable)},\"read_only_reason\":$reason"
+    json.push(",\"machines\":$machines,\"notification_channels\":${std.json.encode(channels)},\"sources\":{")
+    let pairs: Vec<str> = []
+    for key in sources.keys() { pairs.push("${std.json.encode(key)}:${std.json.encode(sources.get(key) ?? fail InvalidConfig {})}") }
+    json.push("${std.text.join(pairs, ",")}}")
+    let empty = editor_doc("{}")?
+    for kind in ["defaults", "network"] {
+        let value = if d.get(root, kind) is .Some(v) { editor_object(d, v, kind, false, false)? }
+            else { editor_object(empty, empty.root_id() ?? fail InvalidConfig {}, kind, false, false)? }
+        json.push(",\"$kind\":$value")
+    }
+    json.push("}")
+    move json
+}
+
+priv fn editor_plan(source: str, local: bool, mid: str, sid: str, body: str, version: str) -> Vec<EditorChange> needs { OpenSSL } fails { InvalidConfig, EditorConflict } {
+    identifier(mid, false)?
+    if !sid.is_empty() { identifier(sid, false)? }
+    let json = std.json.Cursor.new(std.bytes.of_str(body))
+    json.skip_value() ?? fail InvalidConfig {}
+    if !json.at_end() { fail InvalidConfig {} }
+    let req = editor_doc(body)?
+    let root = req.root_id() ?? fail InvalidConfig {}
+    let key = if sid.is_empty() { "machine" } else { "service" }
+    fields(req, root, ["revision", key.clone()])?
+    let rev = field(req, root, "revision")?
+    if !(req.scalar_style(rev) is .Double) { fail InvalidConfig {} }
+    if scalar(req, rev)? != version { fail EditorConflict {} }
+    let d = editor_doc(source)?
+    let top = d.root_id() ?? fail InvalidConfig {}
+    let machines = field(d, top, "machines")?
+    let existing = d.get(machines, mid)
+    let path = "machines/$mid"
+    let kind = "machines"
+    if !sid.is_empty() {
+        let machine = existing ?? fail InvalidConfig {}
+        existing = d.get(field(d, machine, "services")?, sid)
+        path = "$path/services/$sid"
+        kind = "services"
+    }
+    let desired = editor_object(req, field(req, root, key)?, kind, true, true)?
+    let changes: Vec<EditorChange> = []
+    if existing is .Some(current) {
+        let old = editor_doc(editor_object(d, current, kind, true, false)?)?
+        let old_root = old.root_id() ?? fail InvalidConfig {}
+        let next = editor_doc(desired)?
+        let next_root = next.root_id() ?? fail InvalidConfig {}
+        if sid.is_empty() {
+            let services = field(old, old_root, "services")?
+            let supplied = field(next, next_root, "services")?
+            if next.pair_count(supplied) > 0 {
+                editor_diff(old, services, next, supplied, "$path/services", mut changes)?
+                if !changes.is_empty() { fail InvalidConfig {} }
+            }
+            desired = editor_render(next, next_root, "services", editor_render(old, services, "", "")?)?
+        }
+        let target = editor_doc(desired)?
+        editor_diff(old, old_root, target, target.root_id() ?? fail InvalidConfig {}, path, mut changes)?
+    } else { changes.push(EditorChange { path: path.clone(), value: desired.clone() }) }
+    // Validate the whole prospective fleet, including dependencies and network
+    // policy, before considering the physical layout of a write.
+    let candidate = editor_render(d, top, path, desired)?
+    let _ = config(candidate, local) ?? fail InvalidConfig {}
+    move changes
+}
+
+priv fn editor_put(api: Api, source: str, mid: str, sid: str, body: str) -> http.Response needs { OpenSSL, std.sys.Fs } {
+    let changes = try { editor_plan(source, api.local, mid, sid, body, revision(source))? } catch {
+        EditorConflict {} => return http.Response.json(409, EditorError { error: "Configuration has changed; reload and try again" })
+        InvalidConfig {} => return http.Response.json(400, EditorError { error: "Invalid configuration change" })
+    }
+    try {
+        let saved = editor_save(api.filename, source, api.local, changes)?
+        http.Response.json(200, EditorSaved { revision: saved })
+    } catch {
+        EditorConflict {} => http.Response.json(409, EditorError { error: "Configuration has changed; reload and try again" })
+        InvalidConfig {} => http.Response.json(422, EditorError { error: "Cannot safely edit this YAML layout; export the change instead" })
+        std.sys.IoError { .. } => http.Response.json(403, EditorError { error: "Cannot write configuration" })
+        std.Malformed { .. } => http.Response.json(422, EditorError { error: "Cannot edit this configuration" })
+    }
+}
+
+priv fn edit_route(api: Api, path: str, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Fs } {
+    // The editor may save a machine then its first service while older probes drain.
+    let source = match api.pending { .Some(next) => next.source.clone(), .None => api.source.clone() }
+    if req.head.method is .Get && path == "/api/config" {
+        let json = editor_get(source, api.filename, revision(source), api.writable) ?? return http.Response.status(500)
+        return http.Response.ok(move json).with_content_type("application/json")
+    }
+    if !(req.head.method is .Put) { return http.Response.status(404) }
+    let parts = path.split("/")
+    let machine = parts.len() == 4 && path.starts_with("/api/machines/")
+    let service = parts.len() == 5 && path.starts_with("/api/services/") && !parts[4].is_empty()
+    if !machine && !service { return http.Response.status(404) }
+    if !api.writable { return http.Response.json(403, EditorError { error: "Configuration is read-only" }) }
+    let content = http.header_str_opt(req, rx, "content-type") ?? ""
+    if content.split(";")[0].trim() != "application/json" { return http.Response.status(415) }
+    let start = req.body.off.to_u64()
+    let end = start + req.body.len.to_u64()
+    if end > rx.len || end - start > 1048576 { return http.Response.status(413) }
+    let body = std.text.from_utf8_slice(rx[start..end]) ?? return http.Response.status(400)
+    editor_put(api, source, parts[3], if service { parts[4].clone() } else { "" }, body)
+}

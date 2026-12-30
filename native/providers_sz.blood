@@ -1,0 +1,199 @@
+namespace native
+
+priv fn sz_list(value: str) -> Vec<str> {
+    let items: Vec<str> = []
+    for item in value.split(",") {
+        let clean = item.trim()
+        if !clean.is_empty() { items.push(move clean) }
+    }
+    move items
+}
+
+priv fn sz_required(s: Map<str, str>, key: str) -> Option<Vec<str>> {
+    let items = sz_list(s.get(key) ?? return .None)
+    if items.is_empty() { return .None }
+    .Some(move items)
+}
+
+priv fn sz_path(value: str) -> str {
+    form_value(value).replace("+", "%20").replace("%7E", "~")
+}
+
+priv fn sz_take(value: str, count: u64) -> str {
+    let n = 0u64
+    for i in 0..value.len() {
+        if !value.is_char_boundary(i) { continue }
+        if n == count { return value[..i].clone() }
+        n += 1
+    }
+    value.clone()
+}
+
+priv fn sz_truncate(value: str, count: u64) -> str {
+    if value.len() <= count || sz_take(value, count) == value { return value.clone() }
+    "${sz_take(value, count - 1)}…"
+}
+
+priv fn sz_compact(value: str) -> str {
+    let result = ""
+    let start = 0u64
+    for i in 1..value.len() + 1 {
+        if value.is_char_boundary(i) {
+            result.push(value[start..i].trim())
+            start = i
+        }
+    }
+    move result
+}
+
+priv fn sz_email(s: Map<str, str>, m: NotificationMessage, sendgrid: bool) -> Option<http.ClientRequest> {
+    let subject = m.title.clone()
+    if s.lookup("subject_prefix") is .Some(prefix) { subject = "$prefix ${m.title}" }
+    let from = std.json.encode(s.get("from_email") ?? return .None)
+    let body = std.json.encode("${m.line}\n${m.link}")
+    let fields: Vec<str> = []
+    for key in ["to", "cc", "bcc"] {
+        let recipients = sz_list(s.get(key) ?? "")
+        if recipients.is_empty() {
+            if key == "to" { return .None }
+            continue
+        }
+        if sendgrid {
+            let emails: Vec<str> = []
+            for email in recipients { emails.push("{\"email\":${std.json.encode(email)}}") }
+            fields.push("\"$key\":[${std.text.join(emails, ",")}]")
+        } else { fields.push("\"$key\":${std.json.encode(std.text.join(recipients, ","))}") }
+    }
+    let addresses = std.text.join(fields, ",")
+    if sendgrid {
+        let key = s.get("api_key") ?? return .None
+        let data = "{\"personalizations\":[{$addresses}],\"from\":{\"email\":$from},\"subject\":${std.json.encode(subject)},\"content\":[{\"type\":\"text/plain\",\"value\":$body}]}"
+        let r = provider_json("https://api.sendgrid.com/v3/mail/send", data)
+        r.headers.append("Authorization", "Bearer $key") ?? return .None
+        return .Some(move r)
+    }
+    let host = match s.get("region") ?? "us" {
+        "eu" => "api.eu.turbo-smtp.com"
+        "us" => "api.turbo-smtp.com"
+        _ => return .None
+    }
+    let data = "{\"from\":$from,$addresses,\"subject\":${std.json.encode(subject)},\"content\":$body}"
+    let r = provider_json("https://$host/api/v2/mail/send", data)
+    r.headers.append("consumerKey", s.get("consumer_key") ?? return .None) ?? return .None
+    r.headers.append("consumerSecret", s.get("consumer_secret") ?? return .None) ?? return .None
+    .Some(move r)
+}
+
+priv fn sz_serverchan(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key)
+    if lower.starts_with("sctp") {
+        let i = 4u64
+        while i < lower.len() && lower.byte(i) >= 48 && lower.byte(i) <= 57 { i += 1 }
+        if i > 4 && i < lower.len() && lower.byte(i) == 116 {
+            return "https://${lower[4..i]}.push.ft07.com/send/${sz_path(key)}.send"
+        }
+    }
+    "https://sctapi.ftqq.com/${sz_path(key)}.send"
+}
+
+priv fn providers_sz(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    if kind == "sendgrid" || kind == "turbosmtp" { return sz_email(s, m, kind == "sendgrid") }
+    if kind.starts_with("sms") || kind == "serwersms" || kind == "sevenio" || kind == "telnyx" || kind == "twilio" {
+        return sz_sms(s, m, kind)
+    }
+    // RutOS requires a login and then a second request with the returned token.
+    if kind == "teltonika" { return .None }
+    let title = std.json.encode(m.title)
+    let line = std.json.encode(m.line)
+    let link = std.json.encode(m.link)
+    let body = "${m.line}\n${m.link}"
+    let dedup = dedup_key(m)
+    let event = std.json.encode(dedup)
+    if kind == "serverchan" {
+        let url = sz_serverchan(s.get("send_key") ?? return .None)
+        let heading = sz_truncate(m.title.replace("\n", " "), 32)
+        let desp = "${m.line}\n\n${m.link}"
+        return .Some(provider_json(url, "{\"title\":${std.json.encode(heading)},\"desp\":${std.json.encode(desp)}}"))
+    }
+    if kind == "signal" {
+        let url = s.get("url") ?? return .None
+        let number = s.get("number") ?? return .None
+        let recipients: Vec<str> = []
+        let list = sz_required(s, "recipients") ?? return .None
+        for recipient in list { recipients.push(sz_compact(recipient)) }
+        let data = "{\"message\":${std.json.encode(provider_text(m))},\"number\":${std.json.encode(number)},\"recipients\":${std.json.encode(recipients)}}"
+        return .Some(provider_json(url, data))
+    }
+    if kind == "signalgrid" {
+        let key = form_value(s.get("client_key") ?? return .None)
+        let channel = form_value(s.get("channel") ?? return .None)
+        let tag = if m.status == "down" { "CRIT" } else if m.status == "up" { "SUCCESS" } else { "INFO" }
+        let critical = m.status == "down" && (s.get("critical") ?? "false") == "true"
+        let data = "client_key=$key&channel=$channel&title=${form_value(m.title)}&body=${form_value(body)}&type=$tag&critical=$critical"
+        return .Some(provider_form("https://api.signalgrid.co/v1/push", data))
+    }
+    if kind == "splunk" {
+        let url = s.get("rest_url") ?? return .None
+        let action = if m.status == "up" { s.get("auto_resolve") ?? "recovery" } else { s.get("severity") ?? "critical" }
+        if action == "none" { return .None }
+        let tag = std.json.encode(std.text.ascii_upper_str(action))
+        let data = "{\"message_type\":$tag,\"entity_id\":$event,\"entity_display_name\":$title,\"state_message\":${std.json.encode(body)},\"monitoring_tool\":\"Vesper\""
+        if m.status != "up" { data.push(",\"vo_annotate.u.Vesper\":$link") }
+        return .Some(provider_json(url, "$data}"))
+    }
+    if kind == "spugpush" {
+        let key = sz_path(s.get("template_key") ?? return .None)
+        return .Some(provider_json("https://push.spug.cc/send/$key", "{\"title\":$title,\"content\":${std.json.encode(body)}}"))
+    }
+    if kind == "techulus_push" {
+        let sensitive = m.status == "down" && (s.get("time_sensitive") ?? "true") == "true"
+        let data = "{\"title\":$title,\"body\":$line,\"link\":$link,\"timeSensitive\":$sensitive"
+        if s.lookup("channel") is .Some(channel) {
+            for b in channel.chars() {
+                if !(b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return .None }
+            }
+            data.push(",\"channel\":${std.json.encode(channel)}")
+        }
+        if s.lookup("sound") is .Some(sound) { data.push(",\"sound\":${std.json.encode(sound)}") }
+        let r = provider_json("https://push.techulus.com/api/v1/notify", "$data}")
+        r.headers.append("x-api-key", s.get("api_key") ?? return .None) ?? return .None
+        return .Some(move r)
+    }
+    if kind == "threema" { return sz_threema(s, m) }
+    if kind.starts_with("v") || kind.starts_with("w") { return sz_messaging(s, m, kind) }
+
+    let url = s.get("webhook_url") ?? return .None
+    if kind == "signl4" {
+        let status = if m.status == "up" { "resolved" } else { "new" }
+        let data = "{\"title\":$title,\"message\":$line,\"link\":$link,\"X-S4-SourceSystem\":\"Vesper\",\"X-S4-ExternalID\":$event,\"X-S4-Status\":\"$status\"}"
+        return .Some(provider_json(url, data))
+    }
+    if kind == "squadcast" {
+        if m.status == "up" { return .Some(provider_json(url, "{\"status\":\"resolve\",\"event_id\":$event}")) }
+        let data = "{\"message\":$title,\"description\":${std.json.encode(body)},\"tags\":{\"source\":\"vesper\"},\"status\":\"trigger\",\"event_id\":$event}"
+        return .Some(provider_json(url, data))
+    }
+    if kind == "stackfield" {
+        let message = "+${m.title}+\n$body"
+        return .Some(provider_json(url, "{\"Title\":${std.json.encode(message)}}"))
+    }
+    if kind == "teams" {
+        let style = if m.status == "down" { "attention" } else if m.status == "up" { "good" } else { "emphasis" }
+        let data = "{\"type\":\"message\",\"summary\":$title,\"attachments\":[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"contentUrl\":null,\"content\":{"
+        data.push(r#""$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.5","body":["#)
+        data.push("{\"type\":\"Container\",\"style\":\"$style\",\"items\":[{\"type\":\"TextBlock\",\"text\":$title,\"size\":\"Medium\",\"weight\":\"Bolder\",\"wrap\":true}]},")
+        data.push("{\"type\":\"TextBlock\",\"text\":$line,\"wrap\":true}],\"actions\":[{\"type\":\"Action.OpenUrl\",\"title\":\"Open in Vesper\",\"url\":$link}]}}]}")
+        return .Some(provider_json(url, data))
+    }
+    if kind == "yzj" {
+        let token = form_value(s.get("token") ?? return .None)
+        let sep = if url.contains("?") { "&" } else { "?" }
+        return .Some(provider_json("$url${sep}yzjtype=0&yzjtoken=$token", "{\"content\":${std.json.encode(provider_text(m))}}"))
+    }
+    if kind == "zoho_cliq" {
+        let prefix = if m.status == "up" { "### ✅ " } else if m.status == "down" { "🔴 " } else { "" }
+        let message = "$prefix${m.title}\n$body"
+        return .Some(provider_json(url, "{\"text\":${std.json.encode(message)}}"))
+    }
+    .None
+}

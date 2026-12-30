@@ -1,0 +1,25 @@
+namespace dashboard
+
+test "a failed comparison blocks saving until the user accepts the new revision" {
+    let action = FormAction { edit: "compare", error: "Unavailable", icons: [] }
+    let config = FormContext { revision: "first", writable: true, machines: Map.new<str,Vec<str>>(), names: Map.new<str,str>(),
+        sources: Map.new<str,str>(), defaults: Policy { interval_seconds: 30, timeout_seconds: 5,
+            failure_threshold: 3, recovery_threshold: 2, stale_after_seconds: 90 } }
+    config.machines.insert("lab", ["photos"])
+    let d = FormState { isNew: false, machineMode: "existing", machineId: "lab", serviceId: "photos", config: config.clone(), saving: true }
+    d.service.name = "Local"
+    form_action(mut d, action)
+    assert !d.saving && d.conflict == "Unavailable" && d.retry.is_none()
+    action.error = ""
+    config.revision = "second"
+    action.config = .Some(config)
+    action.raw = "{\"name\":\"Remote\"}"
+    form_action(mut d, action)
+    assert d.latest.contains("name: Remote") && d.config.revision == "first"
+    action.edit = "save"
+    let blocked = transition(std.bytes.of_str(std.json.encode(d)), action)?
+    assert std.json.Cursor.new(std.bytes.of_str(blocked.split("\n")[1])).opt_field("save")?.is_none()
+    action.edit = "rebase"
+    form_action(mut d, action)
+    assert d.service.name == "Local" && d.config.revision == "second" && d.conflict == ""
+}

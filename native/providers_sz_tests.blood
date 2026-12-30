@@ -1,0 +1,31 @@
+namespace native
+
+test "SMSEagle keeps v1 names in the query and v2 numeric IDs in JSON" {
+    let s = Map.new<str, str>()
+    s.insert("server_url", "https://box.invalid/")
+    s.insert("access_token", "key&value")
+    s.insert("api_version", "v1")
+    s.insert("recipient_type", "group")
+    s.insert("recipients", "Ops + QA")
+    s.insert("unicode", "true")
+    let legacy = sz_eagle(s, "Lab & prod") ?? http.ClientRequest.post("")
+    assert legacy.url == "https://box.invalid/http_api/send_togroup?access_token=key%26value&groupname=Ops+%2B+QA&message=Lab+%26+prod&highpriority=0&unicode=1"
+    s.insert("recipients", "4, 8")
+    assert sz_eagle(s, "test").is_none()
+    s.insert("api_version", "v2")
+    s.insert("message_type", "tts_advanced")
+    s.insert("duration", "99")
+    let current = sz_eagle(s, "test") ?? http.ClientRequest.post("")
+    assert current.url == "https://box.invalid/api/v2/calls/tts_advanced"
+    if current.body is .Json { data } {
+        assert data.contains("\"groups\":[4,8]") && data.contains("\"duration\":30") && data.contains("\"voice_id\":1")
+    } else { assert false }
+    s.insert("recipients", "4, Ops")
+    assert sz_eagle(s, "test").is_none()
+}
+
+test "ServerChan routes only numeric sctp prefixes and encodes the key as one path segment" {
+    assert sz_serverchan("sctp123tAbC/+ ") == "https://123.push.ft07.com/send/sctp123tAbC%2F%2B%20.send"
+    assert sz_serverchan("sctp12x") == "https://sctapi.ftqq.com/sctp12x.send"
+    assert sz_truncate("界面中", 2) == "界…"
+}

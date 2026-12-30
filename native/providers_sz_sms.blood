@@ -1,0 +1,165 @@
+namespace native
+
+priv fn sz_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() { if value.byte(i) < 128 { out.push_byte(value.byte(i)) } }
+    out.to_str() ?? ""
+}
+
+priv fn sz_sms(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> {
+    let text = provider_text(m)
+    if kind == "smseagle" { return sz_eagle(s, text) }
+    if kind == "serwersms" {
+        let user = std.json.encode(s.get("username") ?? return .None)
+        let password = std.json.encode(s.get("password") ?? return .None)
+        let key = match s.get("recipient_type") ?? "phone" {
+            "group" => "group_id"
+            "phone" => "phone"
+            _ => return .None
+        }
+        let recipient = std.json.encode(s.get("recipient") ?? return .None)
+        let data = "{\"username\":$user,\"password\":$password,\"text\":${std.json.encode(sz_ascii(text))},\"$key\":$recipient"
+        if s.lookup("sender_name") is .Some(sender) { data.push(",\"sender\":${std.json.encode(sender)}") }
+        return .Some(provider_json("https://api2.serwersms.pl/messages/send_sms", "$data}"))
+    }
+    if kind == "sevenio" {
+        let to = std.json.encode(s.get("receiver") ?? return .None)
+        let from = std.json.encode(s.get("sender") ?? "Vesper")
+        let r = provider_json("https://gateway.seven.io/api/sms", "{\"to\":$to,\"from\":$from,\"text\":${std.json.encode(text)}}")
+        r.headers.append("X-Api-Key", s.get("api_key") ?? return .None) ?? return .None
+        r.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move r)
+    }
+    if kind == "sms_gateway" {
+        let to = sz_required(s, "to") ?? return .None
+        if to.len() != 1 { return .None }
+        let url = provider_join(s.get("server_url") ?? return .None, "api/v1/sms/send")
+        let r = provider_json(url, "{\"to\":${std.json.encode(to[0])},\"body\":${std.json.encode(text)}}")
+        r.headers.append("X-API-Key", s.get("api_key") ?? return .None) ?? return .None
+        return .Some(move r)
+    }
+    if kind == "sms_planet" {
+        let sender = form_value(s.get("sender_name") ?? return .None)
+        let to = std.text.join(sz_required(s, "phone_numbers") ?? return .None, ",")
+        let key = s.get("api_token") ?? return .None
+        let r = provider_form("https://api2.smsplanet.pl/sms", "from=$sender&to=${form_value(to)}&msg=${form_value(text)}")
+        r.headers.append("Authorization", "Bearer $key") ?? return .None
+        return .Some(move r)
+    }
+    if kind == "smsc" {
+        let login = form_value(s.get("login") ?? return .None)
+        let password = form_value(s.get("password") ?? return .None)
+        let phones = form_value(s.get("to_number") ?? return .None)
+        let translit = form_value(s.get("translit") ?? "0")
+        let data = "login=$login&psw=$password&phones=$phones&mes=${form_value(text)}&translit=$translit&charset=utf-8&fmt=3"
+        if s.lookup("sender_name") is .Some(sender) { data.push("&sender=${form_value(sender)}") }
+        return .Some(provider_form("https://smsc.kz/sys/send.php", data))
+    }
+    if kind == "smsir" {
+        let mobiles = sz_required(s, "mobiles") ?? return .None
+        if mobiles.len() != 1 { return .None }
+        let mobile = mobiles[0].clone()
+        let digits: Option<u64> = try std.num.parse_u64(mobile)
+        if mobile.len() == 11 && mobile.starts_with("09") && digits.is_some() { mobile = mobile[1..].clone() }
+        let template = std.num.parse_i64(s.get("template_id") ?? return .None) ?? return .None
+        let name = std.json.encode(s.get("parameter_name") ?? "uptkumaalert")
+        let value = m.title.clone()
+        if sz_take(value, 20) != value { value = sz_compact(value) }
+        if sz_take(value, 20) != value { value = "${sz_take(value, 16)}..." }
+        let data = "{\"mobile\":${std.json.encode(mobile)},\"templateId\":$template,\"parameters\":[{\"name\":$name,\"value\":${std.json.encode(value)}}]}"
+        let r = provider_json("https://api.sms.ir/v1/send/verify", data)
+        r.headers.append("X-API-KEY", s.get("api_key") ?? return .None) ?? return .None
+        r.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move r)
+    }
+    if kind == "smsmanager" {
+        let key = form_value(s.get("api_key") ?? return .None)
+        let numbers = std.text.join(sz_required(s, "numbers") ?? return .None, ";")
+        let gateway = form_value(s.get("gateway") ?? "high")
+        let data = "apikey=$key&number=${form_value(numbers)}&message=${form_value(sz_ascii(text))}&gateway=$gateway"
+        return .Some(provider_form("https://http-api-lts.smsmanager.cz/", data))
+    }
+    if kind == "smspartner" {
+        let sender = sz_take(s.get("sender_name") ?? return .None, 11)
+        let numbers = std.text.join(sz_required(s, "phone_numbers") ?? return .None, ",")
+        let key = std.json.encode(s.get("api_key") ?? return .None)
+        let message = sz_take(sz_ascii(text), 639)
+        let data = "{\"apiKey\":$key,\"phoneNumbers\":${std.json.encode(numbers)},\"sender\":${std.json.encode(sender)},\"message\":${std.json.encode(message)}}"
+        let r = provider_json("https://api.smspartner.fr/v1/send", data)
+        r.headers.append("Accept", "application/json") ?? return .None
+        r.headers.append("cache-control", "no-cache") ?? return .None
+        return .Some(move r)
+    }
+    let to = s.get("to_number") ?? return .None
+    let from = s.get("from_number") ?? return .None
+    if kind == "telnyx" {
+        let key = s.get("api_key") ?? return .None
+        let data = "{\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"text\":${std.json.encode(text)}"
+        if s.lookup("messaging_profile_id") is .Some(id) { data.push(",\"messaging_profile_id\":${std.json.encode(id)}") }
+        let r = provider_json("https://api.telnyx.com/v2/messages", "$data}")
+        r.headers.append("Authorization", "Bearer $key") ?? return .None
+        return .Some(move r)
+    }
+    if kind == "twilio" {
+        let account = s.get("account_sid") ?? return .None
+        let user = s.get("api_key_sid") ?? account.clone()
+        let token = s.get("auth_token") ?? return .None
+        let data = "To=${form_value(to)}&From=${form_value(from)}&Body=${form_value(text)}"
+        if s.lookup("messaging_service_sid") is .Some(id) { data.push("&MessagingServiceSid=${form_value(id)}") }
+        let r = provider_form("https://api.twilio.com/2010-04-01/Accounts/${sz_path(account)}/Messages.json", data)
+        r.headers.append("Authorization", provider_basic(user, token)) ?? return .None
+        return .Some(move r)
+    }
+    .None
+}
+
+priv fn sz_eagle(s: Map<str, str>, text: str) -> Option<http.ClientRequest> {
+    let base = s.get("server_url") ?? return .None
+    let token = s.get("access_token") ?? return .None
+    let recipients = sz_required(s, "recipients") ?? return .None
+    let target = s.get("recipient_type") ?? "phone"
+    let mode = s.get("message_type") ?? "sms"
+    let version = s.get("api_version") ?? "v2"
+    if target != "phone" && target != "contact" && target != "group" { return .None }
+    if mode != "sms" && mode != "ring" && mode != "tts" && mode != "tts_advanced" { return .None }
+    let priority = std.num.clamp(std.num.parse_i64(s.get("priority") ?? "0") ?? return .None, 0, 9)
+    let duration = std.num.clamp(std.num.parse_i64(s.get("duration") ?? "10") ?? return .None, 1, 30)
+    let voice = std.num.parse_i64(s.get("voice_id") ?? "1") ?? return .None
+    let unicode = (s.get("unicode") ?? "false") == "true"
+    if version == "v1" {
+        if target != "phone" && (mode != "sms" || recipients.len() != 1) { return .None }
+        let method = if target == "group" { "send_togroup" } else if target == "contact" { "send_tocontact" }
+            else if mode == "sms" { "send_sms" } else if mode == "ring" { "ring_call" } else if mode == "tts" { "tts_call" } else { "tts_adv_call" }
+        let key = if target == "phone" { "to" } else { "${target}name" }
+        let to = form_value(std.text.join(recipients, ","))
+        let url = provider_join(base, "http_api/$method")
+        url.push("?access_token=${form_value(token)}&$key=$to")
+        if mode != "sms" { url.push("&duration=$duration") }
+        if mode != "ring" { url.push("&message=${form_value(text)}") }
+        if mode == "tts_advanced" { url.push("&voice_id=$voice") }
+        if mode == "sms" {
+            let high = if priority > 0 { "1" } else { "0" }
+            let encoding = if unicode { "1" } else { "0" }
+            url.push("&highpriority=$high&unicode=$encoding")
+        }
+        return .Some(http.ClientRequest.get(url))
+    }
+    if version != "v2" { return .None }
+    let data = "{"
+    if target == "phone" { data.push("\"to\":${std.json.encode(recipients)}") }
+    else {
+        let ids: Vec<i64> = []
+        for id in recipients { ids.push(std.num.parse_i64(id) ?? return .None) }
+        data.push("\"${target}s\":${std.json.encode(ids)}")
+    }
+    if mode != "ring" { data.push(",\"text\":${std.json.encode(text)}") }
+    if mode == "sms" {
+        let encoding = if unicode { "unicode" } else { "standard" }
+        data.push(",\"encoding\":\"$encoding\",\"priority\":$priority")
+    } else { data.push(",\"duration\":$duration") }
+    if mode == "tts_advanced" { data.push(",\"voice_id\":$voice") }
+    let endpoint = if mode == "sms" { "messages/sms" } else { "calls/$mode" }
+    let r = provider_json(provider_join(base, "api/v2/$endpoint"), "$data}")
+    r.headers.append("access-token", token) ?? return .None
+    .Some(move r)
+}

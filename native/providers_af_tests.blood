@@ -1,0 +1,49 @@
+namespace native
+
+test "DingTalk and Feishu sign different inputs and timestamp units" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "lab/api", title: "Down", line: "Alert", link: "https://status.invalid", status: "down", at: "2020-09-06T02:47:53Z" }
+        let s = Map.new<str, str>()
+        s.insert("webhook_url", "https://hook.invalid/?token=demo")
+        s.insert("secret_key", "SECdemo")
+        s.insert("secret", "demo")
+        s.insert("mentioning", "specify-users")
+        assert providers_af(s, m, "dingding").is_none()
+        s.insert("user_list", "alice, bob")
+        let ding = providers_af(s, m, "dingding") ?? http.ClientRequest.post("")
+        assert ding.url.ends_with("&timestamp=1599360473000&sign=tGWkA5eQOQNCNPDgphtxIoNLO%2B%2FgD8Lcb705KQoRzeY%3D")
+        if ding.body is .Json { data } {
+            let _ = std.json.format_pretty(data)?
+            assert data.contains("@alice @bob") && data.contains("\"atUserIds\":[\"alice\",\"bob\"]")
+        } else { assert false }
+        let feishu = providers_af(s, m, "feishu") ?? http.ClientRequest.post("")
+        if feishu.body is .Json { data } {
+            let _ = std.json.format_pretty(data)?
+            assert data.contains("l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8=")
+        } else { assert false }
+    }
+}
+
+test "SMS variants preserve recipients, replace old text, and encode reserved characters" {
+    provide { OpenSSL } {
+        let m = NotificationMessage { id: "lab/api", title: "Test & +", line: "é", link: "https://status.invalid", status: "test", at: "2026-01-01T22:00:00Z" }
+        let s = Map.new<str, str>()
+        s.insert("endpoint", "https://hook.invalid/?phone=%2B123&text=old&%74ext=stale")
+        let bot = providers_af(s, m, "call_me_bot") ?? http.ClientRequest.post("")
+        assert bot.url.starts_with("https://hook.invalid/?phone=%2B123&text=Test+%26+%2B%0A%C3%A9")
+        s.insert("mobiles", "123, 456")
+        s.insert("api_token", "demo")
+        let simple = providers_af(s, m, "amootsms") ?? http.ClientRequest.post("")
+        if simple.body is .Text { data } {
+            assert data.contains("SendDateTime=2026-01-02+01%3A30%3A00") && data.ends_with("Mobiles=123%2C456")
+        } else { assert false }
+        s.insert("use_pattern", "true")
+        s.insert("pattern_code_id", "42")
+        assert providers_af(s, m, "amootsms").is_none()
+        s.insert("mobiles", "123")
+        s.insert("use_own_line", "true")
+        let own = providers_af(s, m, "amootsms") ?? http.ClientRequest.post("")
+        assert own.headers.get("Authorization") is .Some("Bearer demo")
+        assert providers_af(s, m, "unknown").is_none()
+    }
+}

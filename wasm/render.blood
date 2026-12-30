@@ -1,0 +1,126 @@
+namespace dashboard
+
+@derive(std.Json) priv struct Sample { at: i64, healthy: bool, latency_ms: i64, message: str }
+@derive(std.Json) priv struct Policy { interval_seconds: i64, timeout_seconds: i64, failure_threshold: i64, recovery_threshold: i64, stale_after_seconds: i64 }
+@derive(std.Json) priv struct Check {
+    id: str, name: str, kind: str, health: str, last_checked: i64, latency_ms: Option<i64> = .None,
+    message: str, failures: i64, successes: i64, policy: Policy, history: Vec<Sample>, range: i64 = 0,
+    stats: Option<Stats> = .None, error: bool = false,
+}
+@derive(std.Json) priv struct Bucket { hour: i64 = 0, seconds: i64 = 0, passes: i64, failures: i64, latency_avg_ms: Option<f64> = .None, latency_min_ms: Option<i64> = .None, latency_max_ms: Option<i64> = .None }
+@derive(std.Json) priv struct Event { at: i64, health: str = "", message: str }
+@derive(std.Json) priv struct Stats { windows: Vec<Bucket>, hours: Vec<Bucket>, events: Vec<Event> }
+@derive(std.Json) priv struct Service {
+    id: str, name: str, icon: str, description: str, health: str, paused: bool, maintenance: bool,
+    silenced_until: i64, source: str, checks: Vec<Check>,
+}
+@derive(std.Json) priv struct Machine { id: str, name: str, site: str, description: str, health: str, services: Vec<Service> }
+@derive(std.Json) priv struct Incident {
+    id: i64, service_id: str, service_name: str, opened_at: i64, resolved_at: i64, acknowledged_at: i64,
+    notification_state: str, correlated_with: Option<str> = .None, events: Vec<Event>,
+}
+@derive(std.Json) priv struct Channel { id: str, kind_name: str, status: str }
+@derive(std.Json) priv struct View {
+    route: str = "", now: i64 = 0, live: bool = false, generated_at: i64, started_at: i64, config_revision: str,
+    config_error: Option<str> = .None, config_writable: bool, machines: Vec<Machine>, incidents: Vec<Incident>,
+    notifications: Vec<Channel>, busy: bool = false, flash: str = "", days: Vec<i64> = [], width: i64 = 640,
+    settings: Option<Settings> = .None, editor: Option<Editor> = .None,
+}
+
+@export("render") pub fn render(input: [u8], mut output: [u8]) -> u32 {
+    let view = std.json.decode<View>(std.text.from_utf8_slice(input) ?? return 0) ?? return 0
+    let markup = page(view)
+    if markup.len() <= output.len {
+        for i in 0..markup.len() { output[i] = markup.byte(i) }
+    }
+    markup.len().to_u32()
+}
+
+priv fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;").replace("\"", "&quot;")
+}
+
+priv fn clock(at: i64) -> str {
+    if at == 0 { return "—" }
+    "<time data-time='$at'></time>"
+}
+
+priv fn duration(seconds: i64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    let unit: i64 = if seconds < 3600 { 60 } else if seconds < 86400 { 3600 } else { 86400 }
+    let first = match unit { 60 => "m", 3600 => "h", _ => "d" }
+    let second = match unit { 60 => "s", 3600 => "m", _ => "h" }
+    let rem = seconds % unit / (unit / (if unit == 86400 { 24 } else { 60 }))
+    if rem == 0 { return "${seconds / unit}$first" }
+    "${seconds / unit}$first $rem$second"
+}
+
+priv fn ago(at: i64, now: i64) -> str {
+    if at == 0 { return "never" }
+    if at > now + 5000 { return "in ${duration((at - now + 500) / 1000)}" }
+    if now - at < 5000 { return "just now" }
+    "${duration((now - at + 500) / 1000)} ago"
+}
+
+priv fn tone(health: str, live: bool) -> str {
+    if !live { return "stale" }
+    match health { "healthy" => "good", "down" => "bad", "recovering" => "warn", "suspect" => "warn", "paused" => "neutral", _ => "stale" }
+}
+
+priv fn label(health: str, live: bool) -> str {
+    let text = match health { "healthy" => "Healthy", "down" => "Down", "recovering" => "Recovering", "suspect" => "Suspect", "paused" => "Paused", "stale" => "Stale", _ => "Unknown" }
+    if live { text.clone() } else { "$text (last known)" }
+}
+
+priv fn dot(color: str, size: i64) -> str {
+    let ring = "<circle cx='6' cy='6' r='4.75' fill='none' stroke='currentColor' stroke-width='1.5'/>"
+    let solid = "<circle cx='6' cy='6' r='5.5'/>"
+    let shape = match color {
+        "good" => solid.clone(), "bad" => "$solid<path d='M6 2.8v3.6M6 8.4v.5' stroke='var(--base)' stroke-width='1.6' stroke-linecap='round'/>",
+        "warn" => "$ring<path d='M6 1.25a4.75 4.75 0 0 1 0 9.5z'/>",
+        "neutral" => "$ring<path d='M4.6 4v4M7.4 4v4' stroke='currentColor' stroke-width='1.4'/>",
+        _ => "<g stroke-dasharray='2.4 1.6'>$ring</g>"
+    }
+    "<svg class='dot $color' width='$size' height='$size' viewBox='0 0 12 12' fill='currentColor' aria-hidden='true'>$shape</svg>"
+}
+
+priv fn badge(health: str, live: bool) -> str {
+    let color = tone(health, live)
+    "<span class='tag $color'>${dot(color, 10)}${label(health, live)}</span>"
+}
+
+priv fn summary(channels: Vec<Channel>) -> str {
+    if channels.is_empty() { return "Notifications: not configured" }
+    if channels.len() == 1 { return "${esc(channels[0].kind_name)}: ${esc(channels[0].status)}" }
+    let failed: i64 = 0
+    for c in channels { if !c.status.starts_with("ok") && c.status != "configured" { failed += 1 } }
+    if failed > 0 { return "Notifications: $failed of ${channels.len()} channels need attention" }
+    "Notifications: ${channels.len()} channels ok"
+}
+
+priv fn page(v: View) -> str {
+    let open: i64 = 0
+    for i in v.incidents { if i.resolved_at == 0 { open += 1 } }
+    let count = if open > 0 { "<span class='count' aria-label='$open open'>$open</span>" } else { "" }
+    let incidents = v.route.starts_with("/incidents")
+    let settings = v.route == "/settings"
+    let current = "aria-current='page'"
+    let home = if !settings && !incidents { current.clone() } else { "" }
+    let inc = if incidents { current.clone() } else { "" }
+    let prefs = if settings { current.clone() } else { "" }
+    let html = "<div class='app'><a class='skip' href='#main'>Skip to content</a><header class='bar'><a href='#/' class='brand' aria-label='Vesper overview'><span aria-hidden='true'>◒</span>vesper</a>"
+    html.push("<nav class='nav' aria-label='Main'><a $home href='#/'>Overview</a><a $inc href='#/incidents'>Incidents$count</a><a $prefs href='#/settings'>Settings</a></nav>")
+    if v.config_writable { html.push("<a class='btn primary add' href='#/services/new'><span aria-hidden='true'>+</span> Add service</a>") }
+    html.push("</header><main class='content' id='main' tabindex='-1'><div class='banners'>")
+    if !v.live { html.push("<div role='status' class='notice stale'>Live connection lost. Current health is unknown. Reconnecting…</div>") }
+    if v.config_error is .Some(err) { html.push("<div class='notice bad'>Configuration error: ${esc(err)}</div>") }
+    if v.flash != "" { html.push("<div role='status' class='notice neutral'>${esc(v.flash)}</div>") }
+    html.push("</div>")
+    if v.editor is .Some(editor) { html.push(editor_page(editor, v)) }
+    else if incidents { html.push(incidents_page(v)) } else if settings { html.push(settings_page(v)) } else { html.push(fleet(v)) }
+    let status = if v.live { "Live · updated ${ago(v.generated_at, v.now)}" } else { "Disconnected · snapshot from ${clock(v.generated_at)}" }
+    let rev = if v.config_revision.len() > 12 { v.config_revision[..v.config_revision.floor_char_boundary(12)].clone() } else { v.config_revision.clone() }
+    let mode = if v.config_writable { "" } else { " · read-only" }
+    html.push("</main><footer class='bottom'><span>$status</span><span>${summary(v.notifications)}</span><span>Config <code>${esc(rev)}</code>$mode</span></footer></div>")
+    move html
+}

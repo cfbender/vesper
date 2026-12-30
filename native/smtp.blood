@@ -1,0 +1,181 @@
+namespace native
+
+// Only a permanent SMTP status should suppress delivery until reconfiguration.
+priv fn smtp_reply(data: [u8], mut offset: u64, expected: str) -> bool fails { DeliveryResult } {
+    for i in offset..data.len {
+        if data[i] != 10 { continue }
+        if i < offset + 4 || data[i - 1] != 13 { fail .Transient }
+        if i != offset + 4 && data[offset + 3] != 32 && data[offset + 3] != 45 { fail .Transient }
+        let code = std.text.from_utf8_slice(data[offset..offset + 3]) ?? fail .Transient
+        if code.starts_with("5") && std.text.is_ascii_digit(code.byte(1)) && std.text.is_ascii_digit(code.byte(2)) { fail .Rejected }
+        if code != expected { fail .Transient }
+        if data[offset + 3] != 45 {
+            if i + 1 != data.len { fail .Transient }
+            return true
+        }
+        offset = i + 1
+    }
+    false
+}
+
+priv fn exchange(fd: std.os.Fd, command: str, expected: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DeliveryResult }
+{
+    if !command.is_empty() { std.sys.Net.send(fd, std.bytes.of_str("$command\r\n")) ?? fail .Transient }
+    let poll = std.sys.Poll.open() ?? fail .Transient
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail .Transient
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while bytes.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || (std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now)) ?? 0) == 0 { fail .Transient }
+        if (std.sys.Net.recv_upto(fd, mut bytes, 4096 - bytes.len()) ?? 0) == 0 { fail .Transient }
+        if smtp_reply(bytes.view_of(), mut offset, expected)? { return }
+    }
+    fail .Transient
+}
+
+// Local SMTP capture only. No credentials, configurable addresses or external routing.
+priv fn send_alert(port: u16, id: str, event: str, time: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, DeliveryResult }
+{
+    let deadline = std.sys.Clock.now() + 2000000000
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    exchange(fd, "", "220", deadline)?
+    exchange(fd, "EHLO vesper.invalid", "250", deadline)?
+    exchange(fd, "MAIL FROM:<monitor@vesper.invalid>", "250", deadline)?
+    exchange(fd, "RCPT TO:<inbox@vesper.invalid>", "250", deadline)?
+    exchange(fd, "DATA", "354", deadline)?
+    let message = "From: monitor@vesper.invalid\r\nTo: inbox@vesper.invalid\r\nSubject: [Vesper] $event: $id\r\n\r\n$id: $event at $time\r\n."
+    exchange(fd, message, "250", deadline)?
+    // Acceptance is final even if the server closes before the QUIT reply.
+    std.sys.Net.send(fd, b"QUIT\r\n") ?? ()
+}
+
+// Keep envelope addresses separate from display names and never emit Bcc.
+priv fn mailbox(raw: str) -> Option<str> {
+    if !notification_line(raw) { return .None }
+    let address = raw.clone()
+    if raw.ends_with(">") {
+        let start = raw.find("<") ?? return .None
+        if raw[0..start].contains(">") || raw[0..start].contains("@") { return .None }
+        address = raw[start + 1..raw.len() - 1].clone()
+    }
+    let parts = address.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || address.len() > 254 { return .None }
+    for c in address.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '+' || c == '@' { continue }
+        return .None
+    }
+    .Some(move address)
+}
+
+priv struct MailSocket { fd: std.os.Fd, session: u64 }
+
+priv fn smtp_command(mut socket: MailSocket, command: str, expected: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, OpenSSL } fails { DeliveryResult } {
+    if socket.session == 0 {
+        exchange(socket.fd, command, expected, deadline)?
+        return
+    }
+    if !command.is_empty() && OpenSSL.write(socket.session, std.bytes.of_str("$command\r\n")) != 1 { fail .Transient }
+    let buffer = std.bytes.Bytes.zeroed(4096)
+    let used = 0u64
+    let offset = 0u64
+    while used < 4096 {
+        let n = OpenSSL.read(socket.session, mut buffer.slice_mut(used, 4096))
+        if n <= 0 { fail .Transient }
+        used += n.to_u64()
+        if smtp_reply(buffer.view_range(0, used), mut offset, expected)? { return }
+    }
+    fail .Transient
+}
+
+priv fn smtp_session(mut socket: MailSocket, settings: Map<str, str>, m: NotificationMessage, deadline: u64, greeting: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, OpenSSL } fails { DeliveryResult } {
+    if greeting { smtp_command(mut socket, "", "220", deadline)? }
+    smtp_command(mut socket, "EHLO vesper.invalid", "250", deadline)?
+    if settings.lookup("username") is .Some(user) {
+        if socket.session == 0 { fail .Rejected }
+        let password = settings.get("password") ?? fail .Rejected
+        let auth = std.bytes.Bytes.new()
+        auth.push_byte(0)
+        auth.push_str(user)
+        auth.push_byte(0)
+        auth.push_str(password)
+        let credentials = std.enc.base64_str(auth.view_of(), .Standard)
+        auth.zeroize()
+        defer { std.text.zeroize(mut credentials) }
+        smtp_command(mut socket, "AUTH PLAIN $credentials", "235", deadline)?
+    }
+    let sender = settings.get("from") ?? fail .Rejected
+    let from = mailbox(sender) ?? fail .Rejected
+    smtp_command(mut socket, "MAIL FROM:<$from>", "250", deadline)?
+    let headers = "From: $sender\r\n"
+    for key in ["to", "cc", "bcc"] {
+        let .Some(list) = settings.lookup(key) else { continue }
+        for item in list.split(",") {
+            let address = mailbox(item.trim()) ?? fail .Rejected
+            smtp_command(mut socket, "RCPT TO:<$address>", "250", deadline)?
+        }
+        if key == "to" { headers.push("To: $list\r\n") }
+        if key == "cc" { headers.push("Cc: $list\r\n") }
+    }
+    let subject = m.title.clone()
+    if settings.lookup("subject_prefix") is .Some(prefix) { subject = "$prefix $subject" }
+    if !notification_line(subject) || !notification_line(m.link) { fail .Rejected }
+    headers.push("Subject: $subject\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n")
+    let lines: Vec<str> = []
+    for item in m.line.split("\n") {
+        if !notification_line(item) { fail .Rejected }
+        lines.push(if item.starts_with(".") { ".$item" } else { item.clone() })
+    }
+    let line = std.text.join(lines, "\r\n")
+    smtp_command(mut socket, "DATA", "354", deadline)?
+    smtp_command(mut socket, "$headers\r\n$line\r\n${m.link}\r\n.", "250", deadline)?
+    if socket.session == 0 { std.sys.Net.send(socket.fd, b"QUIT\r\n") ?? () }
+    else { let _ = OpenSSL.write(socket.session, b"QUIT\r\n") }
+}
+
+priv fn smtp_starttls(fd: std.os.Fd, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DeliveryResult } {
+    exchange(fd, "", "220", deadline)?
+    exchange(fd, "EHLO vesper.invalid", "250", deadline)?
+    exchange(fd, "STARTTLS", "220", deadline)?
+}
+
+priv fn deliver_mail(s: Map<str, str>, n: Notifications, message: NotificationMessage) -> DeliveryResult
+    needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env } {
+    let host = s.get("host") ?? return .Rejected
+    let port = std.num.parse_u16(s.get("port") ?? "587") ?? return .Rejected
+    let security = s.get("security") ?? "starttls"
+    let ip = match notification_address(host, n.ranges) {
+        .Ok(address) => address
+        .Err(reason) => return reason
+    }
+    let address = if ip.contains(":") {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse(ip) ?? return .Rejected, port)
+    } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(ip) ?? return .Rejected, port) }
+    let deadline = std.sys.Clock.now() + 20000000000
+    let extra = if security == "none" || n.private_ca_file.is_empty() { "" } else { read_secret("file:${n.private_ca_file}") ?? return .Rejected }
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? return .Transient
+    std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); return .Transient }
+    if security == "starttls" {
+        let upgrade = try smtp_starttls(fd, deadline)
+        if upgrade is .Err(reason) { std.sys.Net.close_quiet(move fd); return reason }
+    }
+    let raw = std.os.into_raw(move fd)
+    let session = if security == "none" { 0u64 } else { secure_start(raw, host, extra, deadline) }
+    let socket = MailSocket { fd: std.os.from_raw(raw), session }
+    defer { if session != 0 { OpenSSL.finish(session) }; std.sys.Net.close_quiet(move socket.fd) }
+    if security != "none" && session == 0 { return .Transient }
+    let outcome = try smtp_session(mut socket, s, message, deadline, security != "starttls")
+    match outcome {
+        .Ok(_) => .Accepted
+        .Err(reason) => reason
+    }
+}

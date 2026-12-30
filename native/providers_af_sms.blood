@@ -1,0 +1,106 @@
+namespace native
+
+priv fn af_ascii(text: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        if out.len() == limit { break }
+        if text.byte(i) < 128 { out.push_byte(text.byte(i)) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn af_amoot(s: Map<str, str>, m: NotificationMessage, text: str) -> Option<http.ClientRequest> {
+    let api = "https://portal.amootsms.com/rest"
+    let token = s.get("api_token") ?? return .None
+    let line = s.get("line_number") ?? "public"
+    let list = s.get("mobiles") ?? return .None
+    let mobiles = ""
+    for item in list.split(",") {
+        if item.trim().is_empty() { return .None }
+        if !mobiles.is_empty() { mobiles.push(",") }
+        mobiles.push(item.trim())
+    }
+    if mobiles.is_empty() { return .None }
+    if s.lookup("use_pattern") is .Some("true") {
+        // A pattern request can address only one mobile. Never silently drop recipients.
+        if mobiles.contains(",") { return .None }
+        let code = std.num.parse_u64(s.get("pattern_code_id") ?? "") ?? return .None
+        if s.lookup("use_own_line") is .Some("true") {
+            let data = "{\"Token\":${std.json.encode(token)},\"LineNumber\":${std.json.encode(line)},\"Mobile\":${std.json.encode(mobiles)},\"PatternCodeID\":$code,\"PatternValues\":${std.json.encode(text)}}"
+            let request = provider_json("$api/SendWithPatternOWN", data)
+            request.headers.append("Authorization", "Bearer $token") ?? return .None
+            return .Some(move request)
+        }
+        let request = provider_form("$api/SendWithPattern", "Token=${form_value(token)}&Mobile=${form_value(mobiles)}&PatternCodeID=$code&PatternValues=${form_value(text)}")
+        request.headers.append("Authorization", token) ?? return .None
+        return .Some(move request)
+    }
+    let at = std.time.parse_rfc3339(m.at) ?? return .None
+    if at.ns > 9223372036854775807 - 12600000000000 { return .None }
+    let tehran = std.time.format_rfc3339(std.time.Timestamp { ns: at.ns + 12600000000000 })
+    let date = tehran[..19].clone().replace("T", " ")
+    let data = "SendDateTime=${form_value(date)}&SMSMessageText=${form_value(text)}&LineNumber=${form_value(line)}&Mobiles=${form_value(mobiles)}"
+    let request = provider_form("$api/SendSimple", data)
+    request.headers.append("Authorization", token) ?? return .None
+    .Some(move request)
+}
+
+priv fn af_sms(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> {
+    // Aliyun requires a fresh signing nonce and wall clock for each attempt, not the event timestamp.
+    if kind == "aliyun_sms" { return .None }
+    let text = provider_text(m)
+    if kind == "amootsms" { return af_amoot(s, m, text) }
+    if kind == "freemobile" {
+        let login = s.get("user") ?? return .None
+        let key = s.get("api_key") ?? return .None
+        return .Some(provider_json("https://smsapi.free-mobile.fr/sendmsg", "{\"user\":${std.json.encode(login)},\"pass\":${std.json.encode(key)},\"msg\":${std.json.encode(text)}}"))
+    }
+    let user = s.get("username") ?? return .None
+    if kind == "bearsms" {
+        let key = s.get("hash_key") ?? return .None
+        let phone = s.get("phone_number") ?? return .None
+        let url = "https://app.bearsms.com/index.php?app=ws&u=${form_value(user)}&h=${form_value(key)}&op=pv&to=${form_value(phone)}"
+        if s.lookup("sender_id") is .Some(sender) { url.push("&from=${form_value(sender)}") }
+        for i in 0..text.len() {
+            if text.byte(i) >= 128 { url.push("&unicode=1"); break }
+        }
+        url.push("&msg=${form_value(text)}")
+        return .Some(http.ClientRequest.get(url))
+    }
+    if kind == "clicksend_sms" {
+        let key = s.get("api_key") ?? return .None
+        let number = s.get("to_number") ?? return .None
+        let body = af_ascii(text, text.len())
+        let data = "{\"messages\":[{\"body\":${std.json.encode(body)},\"to\":${std.json.encode(number)},\"source\":\"vesper\""
+        if s.lookup("sender_name") is .Some(sender) { data.push(",\"from\":${std.json.encode(sender)}") }
+        data.push("}]}")
+        let request = provider_json("https://rest.clicksend.com/v3/sms/send", data)
+        request.headers.append("Authorization", provider_basic(user, key)) ?? return .None
+        request.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move request)
+    }
+    let password = s.get("password") ?? return .None
+    if kind == "cellsynt" {
+        let dest = s.get("destination") ?? return .None
+        let origin = s.get("originator") ?? "Vesper"
+        let style = s.get("originator_type") ?? "alpha"
+        let long = s.lookup("allow_long_sms") is .Some("true")
+        let concat = if long { "6" } else { "1" }
+        let body = af_ascii(text, if long { 918 } else { 160 })
+        let data = "username=${form_value(user)}&password=${form_value(password)}&destination=${form_value(dest)}&type=text&text=${form_value(body)}&originatortype=${form_value(style)}&originator=${form_value(origin)}&allowconcat=$concat"
+        return .Some(provider_form("https://se-1.cellsynt.net/sms.php", data))
+    }
+    if kind == "egosms" {
+        let phone = s.get("phone_number") ?? return .None
+        let sender = s.get("sender") ?? "EGOSMS"
+        return .Some(http.ClientRequest.get("https://www.egosms.co/api/v1/plain/?number=${form_value(phone)}&message=${form_value(text)}&username=${form_value(user)}&password=${form_value(password)}&sender=${form_value(sender)}&priority=0"))
+    }
+    if kind == "46elks" {
+        let sender = s.get("from_number") ?? return .None
+        let number = s.get("to_number") ?? return .None
+        let request = provider_form("https://api.46elks.com/a1/sms", "from=${form_value(sender)}&to=${form_value(number)}&message=${form_value(text)}")
+        request.headers.append("Authorization", provider_basic(user, password)) ?? return .None
+        return .Some(move request)
+    }
+    .None
+}

@@ -1,0 +1,156 @@
+namespace native
+
+// Keep original bytes separately from decoded scalars: ownership applies to
+// exact bytes, while the exported snapshot is a merge of typed YAML values.
+priv struct DiscoverySnapshot {
+    files: Map<str, str> = Map.new<str, str>(), dirs: Set<str> = Set.new<str>(),
+    budget: LoadBudget = LoadBudget {},
+}
+
+priv fn discovery_snapshot(fd: std.os.Fd, rel: str, depth: u64, mut snap: DiscoverySnapshot)
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidConfig, std.Malformed }
+{
+    if std.sys.Fs.native_fd(fd).is_none() || !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail InvalidConfig {} }
+    let parent = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    let names = Set.new<str>()
+    for item in std.sys.Fs.list(parent)? {
+        let name = item.name
+        if name.starts_with(".") { continue }
+        snap.budget.entries += 1
+        if snap.budget.entries > 10000 { fail InvalidConfig {} }
+        let dir = item.kind is .Dir
+        if !dir && (!(item.kind is .File) || !name.ends_with(".yaml")) { fail InvalidConfig {} }
+        let key = if dir { name.clone() } else { name[0..name.len() - 5].clone() }
+        if !names.insert(std.text.ascii_lower_str(key)) { fail InvalidConfig {} }
+        if !split_key(key, dir, depth) && !(!dir && (name == "_index.yaml" || depth == 0 && name == "_labels.yaml")) { fail InvalidConfig {} }
+        let path = "$rel$name"
+        if dir {
+            let child = std.sys.Fs.open("$parent/$name", .ReadNonBlockNoFollow)?
+            defer { std.sys.Fs.close_quiet(move child) }
+            let _ = snap.dirs.insert(path.clone())
+            discovery_snapshot(child, "$path/", depth + 1, mut snap)?
+        } else {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("$parent/$name", 1048576)?
+            snap.budget.bytes += bytes.len()
+            if snap.budget.bytes > 16777216 { fail InvalidConfig {} }
+            snap.files.insert(move path, bytes.to_str()?)
+        }
+    }
+}
+
+priv fn discovery_flatten(d: yaml.Doc, node: yaml.NodeId, prefix: str, mut result: Map<str, str>) fails { InvalidConfig } {
+    if !(d.kind(node) is .Map) { fail InvalidConfig {} }
+    let seen = Set.new<str>()
+    for i in 0..d.pair_count(node) {
+        let .Some(k) = d.at(node, i * 2) else { fail InvalidConfig {} }
+        let .Some(v) = d.at(node, i * 2 + 1) else { fail InvalidConfig {} }
+        let key = scalar(d, k)?
+        if key.contains(".") || key.is_empty() || !seen.insert(std.text.ascii_lower_str(key)) { fail InvalidConfig {} }
+        let path = "$prefix$key"
+        if d.kind(v) is .Map && d.pair_count(v) > 0 {
+            discovery_flatten(d, v, "$path.", mut result)?
+            continue
+        }
+        let leaf = if d.kind(v) is .Map { "{}" }
+            else if d.kind(v) is .Seq {
+                let seq = "["
+                let keys = Set.new<str>()
+                emit_items(d, v, mut keys, mut seq)?
+                seq.push("]")
+                move seq
+            } else if d.is_null(v) { "null" }
+            else if d.as_bool(v) is .Some(b) { if b { "true" } else { "false" } }
+            else if d.as_u64(v) is .Some(n) { "$n" }
+            else { std.json.encode(scalar(d, v)?) }
+        result.insert(move path, move leaf)
+    }
+}
+
+priv fn discovery_parse(content: str) -> Map<str, str> fails { InvalidConfig } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    options.max_depth = 64
+    let d = yaml.parse_with(content, options) ?? fail InvalidConfig {}
+    let result = Map.new<str, str>()
+    for i in 0..d.node_count() {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if d.anchor(id).is_some() || d.tag(id).is_some() || d.kind(id) is .Alias { fail InvalidConfig {} }
+    }
+    if d.root_id() is .Some(root) { discovery_flatten(d, root, "", mut result)? }
+    move result
+}
+
+priv fn discovery_merge(files: Map<str, str>) -> Map<str, str> fails { InvalidConfig } {
+    let merged = Map.new<str, str>()
+    for file in files.keys() {
+        if file == "_labels.yaml" { continue }
+        let path = file[0..file.len() - 5].clone()
+        let prefix = if path == "_index" { "" } else if path.ends_with("/_index") {
+            std.text.replace(path[0..path.len() - 6].clone(), "/", ".")
+        } else { "${std.text.replace(path, "/", ".")}." }
+        let values = discovery_parse(files.get(file) ?? fail InvalidConfig {})?
+        for key in values.keys() {
+            let full = "$prefix$key"
+            if merged.contains(full) { fail InvalidConfig {} }
+            merged.insert(move full, values.get(key) ?? fail InvalidConfig {})
+        }
+    }
+    if files.lookup("_labels.yaml") is .Some(labels) {
+        let defaults = discovery_parse(labels)?
+        for key in defaults.keys() {
+            if !merged.contains(key) { merged.insert(key.clone(), defaults.get(key) ?? fail InvalidConfig {}) }
+        }
+    }
+    move merged
+}
+
+// A standalone, reference-only YAML snapshot; no Docker call or secret read.
+priv fn discovery_export(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, InvalidConfig, std.Malformed } {
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.lock(fd, .Shared)?
+    let snap = DiscoverySnapshot {}
+    discovery_snapshot(fd, "", 0, mut snap)?
+    discovery_yaml(discovery_merge(snap.files)?)?
+}
+
+// Descend through pinned directory descriptors; never follow a link in a
+// generated path. Recheck original bytes immediately before atomic replace.
+priv fn discovery_publish(fd: std.os.Fd, path: str, before: Option<str>, after: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidConfig, std.Malformed }
+{
+    if std.sys.Fs.native_fd(fd).is_none() || !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail InvalidConfig {} }
+    let parent = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    let split: Option<std.text.Pair> = try std.text.split_once(path, "/")
+    if split is .Some(pair) {
+        identifier(pair.before, false)?
+        let dir = "$parent/${pair.before}"
+        let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(dir)
+        if existing.is_none() { std.sys.Fs.create_dir(dir)? }
+        let child = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move child) }
+        discovery_publish(child, pair.after, before, after)?
+        return
+    }
+    let target = "$parent/$path"
+    if after.is_empty() {
+        let .Some(original) = before else { fail InvalidConfig {} }
+        if std.sys.Fs.read_regular_bounded_nofollow(target, 1048576)?.to_str()? != original { fail InvalidConfig {} }
+        std.sys.Fs.remove(target)?
+        return
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed(path)
+    let temp = "$parent/.vesper-discover-$pid-$seed"
+    let stage = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384u32)?
+    defer { std.sys.Fs.close_quiet(move stage); let _ = (try std.sys.Fs.remove(temp)).ok() }
+    std.sys.Fs.write_all(stage, std.bytes.of_str(after))?
+    std.sys.Fs.sync(stage, .Stable)?
+    if before is .Some(original) {
+        if std.sys.Fs.read_regular_bounded_nofollow(target, 1048576)?.to_str()? != original { fail InvalidConfig {} }
+        std.sys.Fs.rename(temp, target)?
+    } else {
+        // A simultaneous hand-written file must win even after the initial scan.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}

@@ -1,0 +1,234 @@
+namespace native
+
+priv fn gn_segment(value: str) -> str {
+    form_value(value).replace("+", "%20").replace("%7E", "~")
+}
+
+// Count Unicode scalars and leave room for the ellipsis when clipping.
+priv fn gn_clip(value: str, limit: u64) -> str {
+    let count = 0u64
+    let end = 0u64
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 128 && b < 192 { continue }
+        if count == limit { return "${value[..end]}…" }
+        count += 1
+        if count == limit { end = i }
+    }
+    value.clone()
+}
+
+priv fn gn_webhook(s: Map<str, str>, m: NotificationMessage, kind: str, dedup: str, status: str) -> Option<http.ClientRequest> {
+    let url = s.get("webhook_url") ?? return .None
+    let title = std.json.encode(m.title)
+    let link = std.json.encode(m.link)
+    let line = std.json.encode(m.line)
+    let data = ""
+    if kind == "google_chat" {
+        let escaped = m.line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        data = "{\"fallbackText\":$title,\"cardsV2\":[{\"cardId\":\"vesper\",\"card\":{\"header\":{\"title\":$title},\"sections\":[{\"widgets\":["
+        data.push("{\"textParagraph\":{\"text\":${std.json.encode(escaped)}}},")
+        data.push("{\"buttonList\":{\"buttons\":[{\"text\":\"Open in Vesper\",\"onClick\":{\"openLink\":{\"url\":$link}}}]}}]}]}}]}")
+    } else if kind == "google_sheets" {
+        data = "{\"timestamp\":${std.json.encode(m.at)},\"status\":\"$status\",\"monitorName\":$title,\"monitorUrl\":$link,\"message\":$line,\"responseTime\":\"N/A\",\"statusCode\":\"N/A\"}"
+    } else if kind == "grafana_oncall" {
+        let state = if m.status == "up" { "ok" } else { "alerting" }
+        data = "{\"alert_uid\":${std.json.encode(dedup)},\"title\":$title,\"message\":$line,\"state\":\"$state\",\"link_to_upstream_details\":$link}"
+    } else if kind == "halopsa" {
+        let monitor = if m.status == "test" { "\"Vesper\",\"monitor_id\":null" } else { "${std.json.encode(m.id)},\"monitor_id\":${std.json.encode(m.id)}" }
+        data = "{\"title\":$title,\"status\":\"$status\",\"monitor\":$monitor,\"message\":$line,\"link\":$link,\"timestamp\":${std.json.encode(m.at)}}"
+        let request = provider_json(url, data)
+        if s.contains("username") || s.contains("password") {
+            let user = s.get("username") ?? return .None
+            let password = s.get("password") ?? return .None
+            request.headers.append("Authorization", provider_basic(user, password)) ?? return .None
+        }
+        return .Some(move request)
+    } else if kind == "mattermost" {
+        let user = s.get("username") ?? "Vesper"
+        let color = if m.status == "up" { "#32CD32" } else if m.status == "test" { "#439FE0" } else { "#FF0000" }
+        data = "{\"username\":${std.json.encode(user)},\"attachments\":[{\"fallback\":${std.json.encode(provider_text(m))},\"color\":\"$color\",\"title\":$title,\"title_link\":$link,\"text\":$line}]"
+        if s.lookup("channel") is .Some(channel) { data.push(",\"channel\":${std.json.encode(std.text.ascii_lower_str(channel))}") }
+        if s.lookup("icon_url") is .Some(icon) { data.push(",\"icon_url\":${std.json.encode(icon)}") }
+        if s.lookup("icon_emoji") is .Some(raw) {
+            let emoji = ""
+            for part in raw.replace("\t", " ").replace("\n", " ").split(" ") {
+                if part.is_empty() { continue }
+                let second = !emoji.is_empty()
+                emoji = part.clone()
+                if second || m.status != "down" { break }
+            }
+            data.push(",\"icon_emoji\":${std.json.encode(emoji)}")
+        }
+        data.push("}")
+    } else { return .None }
+    .Some(provider_json(url, data))
+}
+
+priv fn gn_nextcloud(s: Map<str, str>, m: NotificationMessage) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let base = s.get("server_url") ?? return .None
+    let token = s.get("conversation_token") ?? return .None
+    let secret = s.get("bot_secret") ?? return .None
+    let message = provider_text(m)
+    let nonce = std.enc.hex_32(sha256(std.bytes.of_str("${m.at}\n$message")))
+    let key = std.bytes.of_str(secret)
+    let input = std.bytes.of_str("$nonce$message")
+    let signature = hmac256(key.view_of(), input.view_of()) ?? return .None
+    let silent = m.status != "test" && (s.get("send_silent_${m.status}") ?? "false") == "true"
+    let url = provider_join(base, "ocs/v2.php/apps/spreed/api/v1/bot/${gn_segment(token)}/message")
+    let request = provider_json(url, "{\"message\":${std.json.encode(message)},\"silent\":$silent}")
+    request.headers.append("OCS-APIRequest", "true") ?? return .None
+    request.headers.append("X-Nextcloud-Talk-Bot-Random", nonce) ?? return .None
+    request.headers.append("X-Nextcloud-Talk-Bot-Signature", std.enc.hex_32(signature)) ?? return .None
+    .Some(move request)
+}
+
+priv fn providers_gn(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let dedup = dedup_key(m)
+    let status = if m.status == "up" { "UP" } else if m.status == "test" { "TEST" } else { "DOWN" }
+    if kind == "google_chat" || kind == "google_sheets" || kind == "grafana_oncall" || kind == "halopsa" || kind == "mattermost" {
+        return gn_webhook(s, m, kind, dedup, status)
+    }
+    if kind == "nextcloud_talk" { return gn_nextcloud(s, m) }
+    let body = "${m.line}\n${m.link}"
+    let title = std.json.encode(m.title)
+    let link = std.json.encode(m.link)
+    let message = std.json.encode(body)
+    let url = ""
+    let data = ""
+    let header = "Authorization"
+    let auth = ""
+    if kind == "goalert" {
+        let base = s.get("base_url") ?? return .None
+        let token = s.get("token") ?? return .None
+        data = "summary=${form_value(m.title)}&details=${form_value(body)}&dedup=${form_value(dedup)}"
+        if m.status == "up" { data.push("&action=close") }
+        let request = provider_form(provider_join(base, "api/v2/generic/incoming"), data)
+        request.headers.append("Authorization", "Bearer $token") ?? return .None
+        return .Some(move request)
+    } else if kind == "gtx_messaging" {
+        let key = s.get("api_key") ?? return .None
+        let sender = s.get("from") ?? return .None
+        let recipient = s.get("to") ?? return .None
+        url = "https://rest.gtx-messaging.net/smsc/sendsms/${gn_segment(key)}/json"
+        data = "from=${form_value(sender)}&to=${form_value(recipient)}&text=${form_value(gn_clip(provider_text(m), 600))}"
+        let request = provider_form(url, data)
+        request.headers.append("Accept", "application/json") ?? return .None
+        return .Some(move request)
+    } else if kind == "gorush" {
+        let base = s.get("server_url") ?? return .None
+        let token = s.get("device_token") ?? return .None
+        let platform: u64 = match s.get("platform") ?? "" {
+            "ios" => 1
+            "android" => 2
+            "huawei" => 3
+            _ => return .None
+        }
+        let retry = std.num.parse_i64(s.get("retry") ?? "0") ?? return .None
+        if retry < 0 { return .None }
+        url = provider_join(base, "api/push")
+        data = "{\"notifications\":[{\"tokens\":[${std.json.encode(token)}],\"platform\":$platform,\"title\":$title,\"message\":$message,\"retry\":$retry"
+        if s.lookup("priority") is .Some(priority) {
+            if priority != "high" && priority != "normal" { return .None }
+            data.push(",\"priority\":${std.json.encode(priority)}")
+        }
+        if s.lookup("topic") is .Some(topic) { data.push(",\"topic\":${std.json.encode(topic)}") }
+        data.push("}]}")
+    } else if kind == "gotify" {
+        let base = s.get("server_url") ?? return .None
+        let priority = std.num.parse_u64(s.get("priority") ?? "8") ?? return .None
+        if priority > 10 { return .None }
+        url = provider_join(base, "message")
+        header = "X-Gotify-Key"
+        auth = s.get("application_token") ?? return .None
+        data = "{\"title\":$title,\"message\":$message,\"priority\":$priority,\"extras\":{\"client::notification\":{\"click\":{\"url\":$link}}}}"
+    } else if kind == "heii_oncall" {
+        let trigger = s.get("trigger_id") ?? return .None
+        let key = s.get("api_key") ?? return .None
+        let action = if m.status == "up" { "resolve" } else { "alert" }
+        url = "https://api.heyoncall.com/triggers/${gn_segment(trigger)}/$action"
+        auth = "Bearer $key"
+        data = "{\"title\":$title,\"message\":${std.json.encode(m.line)},\"url\":$link,\"status\":\"$status\"}"
+    } else if kind == "home_assistant" {
+        let base = s.get("url") ?? return .None
+        let token = s.get("access_token") ?? return .None
+        let service = s.get("service") ?? "notify"
+        if service.starts_with("notify.") { service = service[7..service.len()].clone() }
+        if service.is_empty() { return .None }
+        for i in 0..service.len() {
+            let b = service.byte(i)
+            if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 95 { return .None }
+        }
+        url = provider_join(base, "api/services/notify/$service")
+        auth = "Bearer $token"
+        data = "{\"title\":$title,\"message\":$message"
+        if service != "persistent_notification" {
+            data.push(",\"data\":{\"channel\":\"Vesper\",\"url\":$link,\"clickAction\":$link")
+            if m.status == "up" { data.push(",\"status\":1") }
+            if m.status == "down" { data.push(",\"status\":0") }
+            data.push("}")
+        }
+        data.push("}")
+    } else if kind == "indigo" {
+        // Executing an action group requires a second, ordered request.
+        if s.contains("action_group_id") { return .None }
+        let base = s.get("server_url") ?? return .None
+        let key = s.get("api_key") ?? return .None
+        let variable = std.num.parse_i64(s.get("variable_id") ?? "") ?? return .None
+        url = provider_join(base, "v2/api/command")
+        auth = "Bearer $key"
+        data = "{\"id\":\"vesper\",\"message\":\"indigo.variable.updateValue\",\"objectId\":$variable,\"parameters\":{\"value\":${std.json.encode(provider_text(m))}}}"
+    } else if kind == "jira_service_management" {
+        let key = s.get("api_key") ?? return .None
+        auth = "GenieKey $key"
+        url = "https://api.atlassian.com/jsm/ops/integration/v2/alerts"
+        let alias = dedup.replace("/", "-")
+        if m.status == "up" {
+            url.push("/${gn_segment(alias)}/close?identifierType=alias")
+            data = "{\"source\":\"Vesper\",\"note\":${std.json.encode(gn_clip(body, 25000))}}"
+        } else {
+            let priority = if m.status == "test" { "P5" } else { s.get("priority") ?? "P3" }
+            if priority != "P1" && priority != "P2" && priority != "P3" && priority != "P4" && priority != "P5" { return .None }
+            data = "{\"message\":${std.json.encode(gn_clip(m.title, 130))},\"alias\":${std.json.encode(alias)},\"description\":${std.json.encode(gn_clip(body, 15000))},\"source\":\"Vesper\",\"priority\":\"$priority\",\"tags\":[\"Vesper\"]"
+            if m.status != "test" { data.push(",\"entity\":${std.json.encode(gn_clip(m.id, 512))}") }
+            data.push("}")
+        }
+    } else if kind == "keep" {
+        let base = s.get("server_url") ?? return .None
+        header = "X-API-KEY"
+        auth = s.get("api_key") ?? return .None
+        let state = if m.status == "up" { "resolved" } else { "firing" }
+        let severity = if m.status == "test" { "info" } else { "critical" }
+        url = provider_join(base, "alerts/event")
+        data = "{\"name\":$title,\"status\":\"$state\",\"severity\":\"$severity\",\"lastReceived\":${std.json.encode(m.at)},\"message\":${std.json.encode(m.line)},\"description\":$message,\"source\":[\"vesper\"],\"fingerprint\":${std.json.encode(dedup)},\"url\":$link"
+        if m.status != "test" { data.push(",\"service\":${std.json.encode(m.id)}") }
+        data.push("}")
+    } else if kind == "lunasea" {
+        let target = s.get("target") ?? "device"
+        if target != "user" && target != "device" { return .None }
+        let id = s.get("target_id") ?? return .None
+        url = "https://notify.lunasea.app/v1/custom/$target/${gn_segment(id)}"
+        data = "{\"title\":$title,\"body\":$message}"
+    } else if kind == "notifery" {
+        url = "https://api.notifery.com/event"
+        header = "x-api-key"
+        auth = s.get("api_key") ?? return .None
+        data = "{\"title\":${std.json.encode(gn_clip(m.title, 255))},\"message\":${std.json.encode(gn_clip(body, 2048))}"
+        if m.status == "up" { data.push(",\"code\":0") }
+        if m.status == "down" { data.push(",\"code\":1") }
+        if s.lookup("group") is .Some(group) { data.push(",\"group\":${std.json.encode(group)}") }
+        data.push("}")
+    } else if kind == "notifyapp" {
+        let id = s.get("device_id") ?? return .None
+        let token = s.get("token") ?? return .None
+        url = "https://push.getnotifyapp.com/notify-json/${gn_segment(id)}?token=${form_value(token)}"
+        data = "{\"title\":$title,\"text\":$message"
+        if s.lookup("icon_url") is .Some(icon) { data.push(",\"iconUrl\":${std.json.encode(icon)}") }
+        if m.status == "down" { data.push(",\"timeSensitive\":true") }
+        data.push("}")
+    } else { return gn_chat(s, m, kind, dedup) }
+    let request = provider_json(url, data)
+    if kind != "gorush" && kind != "lunasea" { request.headers.append(header, auth) ?? return .None }
+    if kind == "heii_oncall" || kind == "jira_service_management" { request.headers.append("Accept", "application/json") ?? return .None }
+    .Some(move request)
+}

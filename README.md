@@ -2,6 +2,8 @@
 
 A status monitor for your homelab. You describe machines and services in YAML; Vesper probes them, records history in SQLite and can send incidents to the notification services Uptime Kuma supports, from Telegram, Discord and ntfy to email, SMS gateways and PagerDuty. It ships as one container with a web UI.
 
+Rust remains the published server. The experimental [Blood daemon and desktop client](native/README.md) have a separate Linux container and [offline migration guide](native/MIGRATION.md). You can also [try the Blood WebAssembly dashboard alongside React](wasm/README.md) on the Blood daemon.
+
 ![Vesper overview: four machines with their services, Sonarr down, MinIO paused, Paperless-ngx in maintenance](.github/readme/overview-desktop.png)
 
 Each machine is a full-width row of service tiles. Open a service to see each check's latest evidence, uptime over the last hour, day, week, month and year, a response-time chart, daily uptime, state-change events, its policy and recent samples. From there you can recheck, silence or edit it.

@@ -1,0 +1,173 @@
+namespace native
+
+priv struct DiscoveryReport { errors: Vec<str> = [], warnings: Vec<str> = [], unavailable: Vec<str> = [] }
+priv struct Declarations {
+    // Each service owns a map of dotted paths to raw Docker strings. The
+    // empty service ID is reserved for the local container's configuration.
+    labels: Map<str, Map<str, str>>, broken: Set<str>, blocked: bool = false,
+}
+
+priv fn shown_label(key: str) -> str {
+    if key.len() > 200 { return "<label>" }
+    for ch in key.chars() {
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+            ch == '.' || ch == '-' || ch == '_' || ch == '/') { return "<label>" }
+    }
+    key.clone()
+}
+
+priv fn docker_labels(containers: Vec<DockerContainer>, machine: str, own: str, mut report: DiscoveryReport) -> Declarations {
+    let found = Declarations { labels: Map.new<str, Map<str, str>>(), broken: Set.new<str>() }
+    let origins = Map.new<str, str>()
+    for c in containers {
+        let local = !own.is_empty() && c.id.starts_with(own)
+        if local && !found.labels.contains("") { found.labels.insert("", Map.new<str, str>()) }
+        let name = shown_label(c.name)
+        let keys = c.labels.keys()
+        keys.sort()
+        for key in keys {
+            if !key.starts_with("vesper.") { continue }
+            let rest = key[7..key.len()].clone()
+            let path = std.text.split_once(rest, ".") ?? std.text.Pair { before: "", after: "" }
+            let s = path.before
+            let settings = s == "defaults" || s == "network" || s == "machines" || s == "notifications"
+            if settings && !local {
+                report.warnings.push("$machine: container $name: label `${shown_label(key)}` sets Vesper's own configuration, which is read only from the labels of the container Vesper runs in; ignored")
+                continue
+            }
+            if !split_key(s, false, 1) || path.after.is_empty() {
+                report.errors.push("$machine: container $name: label `${shown_label(key)}` is not vesper.<service>.<field> with a service ID of ASCII letters, digits, '-' and '_'")
+                found.blocked = true
+                continue
+            }
+            let sid = if settings { "" } else { s.clone() }
+            let field = if settings { rest.clone() } else { path.after.clone() }
+            let values = found.labels.remove(sid) ?? Map.new<str, str>()
+            let text = c.labels.get(key) ?? ""
+            if values.contains(field) {
+                if (values.get(field) ?? "") != text && found.broken.insert(sid.clone()) {
+                    let other = origins.get(key) ?? ""
+                    report.errors.push("$machine/$sid: label `${shown_label(key)}` differs between containers $other and $name")
+                    found.blocked = true
+                }
+            } else {
+                origins.insert(key.clone(), name.clone())
+                values.insert(move field, move text)
+            }
+            found.labels.insert(move sid, move values)
+        }
+    }
+    move found
+}
+
+priv fn label_list(value: str) -> Vec<str> {
+    let items: Vec<str> = []
+    for part in value.split(",") {
+        let text = std.text.trim(part)
+        if !text.is_empty() { items.push(move text) }
+    }
+    move items
+}
+
+priv fn label_type(parts: Vec<str>, settings: bool) -> str {
+    let n = parts.len()
+    let first = parts[0]
+    let last = parts[n - 1]
+    let policy_keys: Vec<str> = ["interval_seconds", "timeout_seconds", "stale_after_seconds", "failure_threshold", "recovery_threshold"]
+    if settings {
+        if first == "defaults" && n == 2 && policy_keys.contains(last) { return "number" }
+        if first == "network" && n == 2 {
+            if last == "allowed_cidrs" { return "list" }
+            if last == "max_concurrent" || last == "max_response_bytes" { return "number" }
+            if last == "private_ca_file" { return "text" }
+        }
+        if first == "machines" && n == 3 && split_key(parts[1], false, 1) {
+            if last == "name" || last == "description" || last == "site" || last == "host_service" { return "text" }
+        }
+        if first == "notifications" {
+            if n == 2 && last == "reminder_seconds" { return "number" }
+            if n == 2 && last == "dashboard_url" { return "text" }
+            if n >= 4 && parts[1] == "channels" && split_key(parts[2], false, 1) {
+                if n == 5 && (last == "file" || last == "env") { return "reference" }
+                if n == 4 && (last == "silent" || last == "protect_content" || last == "suppress_notifications" || last == "rich_message" || last == "channel_notify") { return "bool" }
+                if n == 4 { return "text" }
+            }
+        }
+    } else if n == 1 {
+        if first == "name" || first == "description" || first == "icon" { return "text" }
+        if first == "paused" || first == "notifications" { return "bool" }
+        if first == "depends_on" { return "list" }
+    } else if first == "checks" && n >= 3 && split_key(parts[1], false, 1) {
+        if n == 3 {
+            if last == "enabled" || last == "follow_redirects" { return "bool" }
+            if last == "name" || last == "kind" || last == "url" || last == "host" || last == "body_contains" { return "text" }
+            if policy_keys.contains(last) || last == "port" || last == "expected_status" || last == "grace_seconds" || last == "expected_interval_seconds" { return "number" }
+        }
+        if (last == "env" || last == "file") && (n == 4 && parts[2] == "token" || n == 5 && parts[2] == "headers") { return "reference" }
+    }
+    "unknown"
+}
+
+priv fn type_labels(values: Map<str, str>, settings: bool, mut typed: Map<str, str>) -> str {
+    let checks = Set.new<str>()
+    for path in values.keys() {
+        let parts = path.split(".")
+        for part in parts { if part.is_empty() { return "empty label segment" } }
+        let value = values.get(path) ?? ""
+        let why = "label `${shown_label(path)}`"
+        let kind = label_type(parts, settings)
+        let leaf = if kind == "bool" {
+            if value != "true" && value != "false" { return "$why must be true or false" }
+            value.clone()
+        } else if kind == "number" {
+            let number = std.num.parse_u64(value) ?? return "$why must be a whole number"
+            "$number"
+        } else if kind == "list" { std.json.encode(label_list(value)) }
+        else if kind == "reference" {
+            if !valid_secret_name(value, path.ends_with(".file")) { return "$why invalid secret reference" }
+            std.json.encode(value)
+        } else if kind == "text" { std.json.encode(value) }
+        else if path == "maintenance" { return "$why cannot be set by a label; maintenance windows need hand-written YAML" }
+        else { return "$why: unknown field `${shown_label(parts[parts.len() - 1])}` or invalid field type" }
+        typed.insert(path.clone(), move leaf)
+        if !settings && parts[0] == "checks" { let _ = checks.insert(parts[1].clone()) }
+    }
+    for id in checks.items() {
+        let base = "checks.$id"
+        if !typed.contains("$base.kind") {
+            let kind = if typed.contains("$base.token.env") || typed.contains("$base.token.file") { "push" }
+                else if typed.contains("$base.host") || typed.contains("$base.port") { "tcp" } else { "http" }
+            typed.insert("$base.kind", std.json.encode(kind))
+        }
+    }
+    ""
+}
+
+// Only plain identifier keys are emitted unquoted. Values have already been
+// encoded as JSON scalars or arrays, which are also valid YAML flow values.
+priv fn discovery_yaml(values: Map<str, str>) -> str fails { InvalidConfig } {
+    let paths = values.keys()
+    paths.sort()
+    let previous: Vec<str> = []
+    let out = ""
+    for path in paths {
+        let parts = path.split(".")
+        let shared = 0u64
+        while shared < parts.len() && shared < previous.len() && previous[shared] == parts[shared] { shared += 1 }
+        if shared > 0 && shared == previous.len() { fail InvalidConfig {} }
+        for i in shared..parts.len() {
+            let key = parts[i]
+            for j in 0..i { out.push("  ") }
+            if split_key(key, false, 1) && key.byte(0) >= 65 && key != "null" && key != "true" && key != "false" {
+                out.push(key)
+            } else { out.push(std.json.encode(key)) }
+            if i + 1 == parts.len() {
+                out.push(": ")
+                out.push(values.get(path) ?? fail InvalidConfig {})
+                out.push("\n")
+            } else { out.push(":\n") }
+        }
+        previous = move parts
+    }
+    if out.is_empty() { "{}\n" } else { move out }
+}

@@ -1,0 +1,62 @@
+namespace native
+
+priv fn discovery_loop(interval: u64, stop: std.sync.Channel<bool>)
+    needs { OpenSSL, std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    while stop.recv_timeout(interval * 1000000000) is .Err(.Timeout) {
+        let _ = discovery_command(["discover"])
+    }
+}
+
+priv fn serve(healthcheck: bool) -> u8 needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ui.WindowHost, IconDecoder } fails { std.sys.IoError } {
+    let dev = discovery_env("VESPER_DEV_MODE", "false") == "true"
+    let address = discovery_env("VESPER_LISTEN", if dev || healthcheck { "127.0.0.1:8080" } else { "0.0.0.0:8080" })
+    let parts = address.split(":")
+    if parts.len() != 2 || (std.num.parse_u16(parts[1]) ?? 0u16) == 0 {
+        std.sys.Stdio.eprintln("VESPER_LISTEN must be IPv4:PORT")
+        return 2
+    }
+    if healthcheck {
+        let local = "127.0.0.1:${parts[1]}"
+        let request = http.ClientRequest.get("http://$local/healthz")
+        request.timeout.total_ms = 2000
+        let response = http.Client.execute(request) ?? return 1
+        if response.status != 200 { return 1 }
+        std.sys.Stdio.write_out("Vesper is listening\n")?
+        return 0
+    }
+    let listener = listener_policy(parts[0], discovery_env("VESPER_PUBLIC_URL", ""), discovery_env("VESPER_TRUSTED_PROXIES", "")) ?? {
+        std.sys.Stdio.eprintln("Configure an HTTPS VESPER_PUBLIC_URL and IPv4 VESPER_TRUSTED_PROXIES, or use loopback in development")
+        return 2
+    }
+    if !dev && listener.peers.is_empty() { std.sys.Stdio.eprintln("Direct access requires VESPER_DEV_MODE=true"); return 2 }
+    listener.server = true
+    std.sys.Stdio.eprintln("Vesper has no built-in authentication. Protect management access at the reverse proxy.")
+    let dir = discovery_env("VESPER_DATA_DIR", "./data")
+    std.sys.Fs.make_dir_all(dir)?
+    if (try std.sys.Fs.lstat("$dir/vesper.db")) is .Ok(_) {
+        if !((try std.sys.Fs.lstat("$dir/vesper-native.db")) is .Ok(info) && info.kind is .File && info.len > 0) {
+            std.sys.Stdio.eprintln("Rust database detected. Stop Rust and follow native/MIGRATION.md before starting Vesper in Blood.")
+            return 2
+        }
+    }
+    std.sys.Fs.make_dir_all("$dir/icons")?
+    let args: Vec<str> = ["daemon", discovery_env("VESPER_CONFIG_DIR", "./config"), "$dir/vesper-native.db", parts[1].clone()]
+    if discovery_env("VESPER_DISCOVER_DOCKER", "").is_empty() { return command(args, listener)? }
+    if discovery_env("VESPER_CONFIG_READ_ONLY", "false") != "false" {
+        std.sys.Stdio.eprintln("Docker discovery requires VESPER_CONFIG_READ_ONLY=false")
+        return 2
+    }
+    // Reconcile revoked grants before starting any checks.
+    if discovery_command(["discover"]) == 1 { return 1 }
+    let interval = std.num.parse_u64(discovery_env("VESPER_DISCOVER_INTERVAL", "30")) ?? return 2
+    let stop = std.sync.Channel.new<bool>(1)
+    let exit = provide { std.sys.Env.Snapshot } { scope {
+        let task = fork { discovery_loop(interval, stop) }
+        let code = command(args, listener) ?? 1u8
+        stop.close()
+        std.tasks.Task.join_ok(move task)
+        code
+    } }
+    std.sync.Channel.release(move stop)
+    exit
+}

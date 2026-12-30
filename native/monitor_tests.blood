@@ -1,0 +1,49 @@
+namespace native
+
+test "failed recovery stays down and needs two new consecutive passes" {
+    let s = State {}
+    for i in 1..=3 {
+        s = advance(s, false, 3, 2)
+        assert s.down == (i == 3)
+    }
+    s = advance(s, true, 3, 2)
+    assert s.down
+    s = advance(s, false, 3, 2)
+    assert s.down
+    s = advance(s, true, 3, 2)
+    assert s.down
+    assert !advance(s, true, 3, 2).down
+}
+
+test "a passing sample resets suspicion before the threshold" {
+    let s = advance(State {}, false, 2, 1)
+    s = advance(s, true, 2, 1)
+    assert !advance(s, false, 2, 1).down
+}
+
+test "an incident closes only after every active check has fresh healthy evidence" {
+    let readings: Vec<Reading> = [Reading { health: "Healthy" }, Reading { health: "Paused" }]
+    assert service_health(readings, true) == "Healthy"
+    readings.push(Reading { health: "Suspect" })
+    assert service_health(readings, false) == "Suspect"
+    assert service_health(readings, true) == "Recovering"
+    readings.push(Reading { health: "Stale" })
+    assert service_health(readings, true) == "Stale"
+    readings.push(Reading { health: "Down" })
+    assert service_health(readings, true) == "Down"
+}
+
+test "weekly maintenance includes start and excludes end" {
+    let windows: Vec<Window> = [Window { start: 10, end: 70, weekly: true }]
+    assert !maintenance(windows, 9)
+    assert maintenance(windows, 10)
+    assert !maintenance(windows, 70)
+    assert maintenance(windows, 604869)
+    assert !maintenance(windows, 604870)
+}
+
+test "uptime distinguishes no observations from zero successes" {
+    assert percent(0, 0) == "—"
+    assert percent(0, 4) == "0.0%"
+    assert percent(2, 3) == "66.7%"
+}

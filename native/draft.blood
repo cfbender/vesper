@@ -1,0 +1,66 @@
+namespace native
+
+@derive(std.Json) priv struct DraftResult { healthy: bool, latency_ms: u64, message: str }
+
+// The editor sends a full check object, including defaults for inactive fields.
+// Reuse its compact representation and validate against the live network policy.
+priv fn draft_checks(api: Api, body: str) -> Vec<Config> needs { OpenSSL } fails { InvalidConfig } {
+    let _ = std.json.format_pretty(body) ?? fail InvalidConfig {}
+    let input = editor_doc(body)?
+    let root = input.root_id() ?? fail InvalidConfig {}
+    fields(input, root, ["checks"])?
+    let node = field(input, root, "checks")?
+    if input.pair_count(node) == 0 || input.pair_count(node) > 32 { fail InvalidConfig {} }
+    let checks = editor_value(input, node, "checks", true, true)?
+    let active = editor_doc(api.source)?
+    let top = active.root_id() ?? fail InvalidConfig {}
+    let source = "machines: {draft: {services: {draft: {checks: $checks}}}}\n"
+    for key in ["network", "defaults"] {
+        if active.get(top, key) is .Some(value) {
+            source.push("$key: ${editor_render(active, value, "", "")?}\n")
+        }
+    }
+    // Report policy denials per check. run_probe filters literals and DNS
+    // answers against the active CIDRs before opening a socket.
+    parse_checks(source, api.local) ?? fail InvalidConfig {}
+}
+
+priv fn test_draft(api: Api, req: http.WireRequest, rx: [u8]) -> http.Response needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let content = http.header_str_opt(req, rx, "content-type") ?? ""
+    if content.split(";")[0].trim() != "application/json" { return http.Response.status(415) }
+    let start = req.body.off.to_u64()
+    let body = std.text.from_utf8_slice(rx[start..start + req.body.len.to_u64()]) ?? return http.Response.status(400)
+    let checks = draft_checks(api, body) ?? return http.Response.json(400, EditorError { error: "Invalid draft checks" })
+    let results: Vec<str> = []
+    for c in checks {
+        let start_time = std.sys.Clock.now()
+        let o = if c.kind == "push" { probe_failure("Push checks wait for a heartbeat") } else { run_probe(c) }
+        let result = DraftResult { healthy: o.pass, latency_ms: (std.sys.Clock.now() - start_time) / 1000000, message: o.message.clone() }
+        results.push("${std.json.encode(c.key.split("/")[2])}:${std.json.encode(result)}")
+    }
+    http.Response.ok("{\"results\":{${std.text.join(results, ",")}}}").with_content_type("application/json")
+}
+
+priv fn test_channel(api: Api, path: str, store: std.sync.Shared<std.sync.Mutex<str>>) -> http.Response needs { OpenSSL, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let n = api.services[0].checks[0].channels
+    for channel in n.channels {
+        if path != "/api/notifications/${channel.id}/test" { continue }
+        let values = resolve_notification(channel) ?? return http.Response.json(502, EditorError { error: "Could not resolve channel settings" })
+        let resolved = NotificationChannel { id: channel.id.clone(), kind: channel.kind.clone(), values: move values }
+        let recipient = recipient_key(resolved)
+        let now = std.sys.Clock.wall().ns / 1000000000
+        let delay = std.sync.Shared.with_mutex<str, Option<i64>>(store, |mut db: str| -> Option<i64> { try test_delay(db, recipient, now) })
+        let .Some(seconds) = delay else { return http.Response.status(500) }
+        if seconds > 0 { return http.Response.json(429, EditorError { error: "Rate limited; retry after $seconds seconds" }) }
+        let m = NotificationMessage { id: channel.id.clone(), title: "Vesper: Test", line: "Test notification from Vesper",
+            link: n.dashboard.clone(), status: "test", at: stamp(now) }
+        let verdict = deliver_notification(n, resolved, m)
+        let finished = std.sys.Clock.wall().ns / 1000000000
+        let saved = std.sync.Shared.with_mutex<str, Option<()>>(store, |mut db: str| -> Option<()> { try save_test_outcome(db, recipient, verdict, finished, n.revision) })
+        if saved is .None { return http.Response.status(500) }
+        if verdict is .Accepted { return http.Response.json(200, Message { message: "Test notification accepted" }) }
+        if verdict is .RetryAfter(wait) { return http.Response.json(429, EditorError { error: "Rate limited; retry after $wait seconds" }) }
+        return http.Response.json(502, EditorError { error: "Test notification failed" })
+    }
+    http.Response.json(404, EditorError { error: "Unknown notification channel" })
+}

@@ -1,0 +1,90 @@
+namespace native
+
+priv struct Service { id: str, machine: str, service: str, checks: Vec<Config> }
+
+priv fn group(checks: Vec<Config>) -> Vec<Service> {
+    let services: Vec<Service> = []
+    for i in 0..checks.len() {
+        let c = checks[i]
+        if i == 0 || checks[i - 1].id != c.id {
+            services.push(Service { id: c.id.clone(), machine: c.machine.clone(), service: c.service.clone(), checks: [] })
+        }
+        let last = services.len() - 1
+        services[last].checks.push(c.clone())
+    }
+    move services
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.os.Libc, http.DnsLookup, std.tasks.PoolTasks, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { ui.WindowHost, IconDecoder, OpenSSL } {
+            if OpenSSL.init() != 1 { std.sys.Stdio.eprintln("Cannot initialize OpenSSL"); return 1 }
+            command(std.os.args(), Listener {})?
+        }
+    }
+}
+
+priv fn command(args: Vec<str>, listener: Listener) -> u8 needs { OpenSSL, std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ui.WindowHost, IconDecoder } fails { std.sys.IoError } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        std.sys.Stdio.write_out("""
+            native [serve|healthcheck|discover|validate|export]
+            native daemon CONFIG DATABASE PORT [--local [--smtp-demo PORT]]
+            native client PORT
+            native check|watch|monitor CONFIG DATABASE [--local [--smtp-demo PORT]]
+            native validate|export CONFIG [--local]
+            serve requires VESPER_PUBLIC_URL and VESPER_TRUSTED_PROXIES or VESPER_DEV_MODE=true.
+            See native/README.md for paths, security and discovery settings.
+            """)?
+        return 0
+    }
+    if args.is_empty() || args[0] == "serve" || args[0] == "healthcheck" {
+        if args.len() > 1 { return 2 }
+        return serve(!args.is_empty() && args[0] == "healthcheck")?
+    }
+    if args.len() == 1 && (args[0] == "validate" || args[0] == "export") {
+        return command([args[0].clone(), discovery_env("VESPER_CONFIG_DIR", "./config")], listener)?
+    }
+    if args.len() > 0 && args[0] == "discover" { return if discovery_command(args) == 0 { 0 } else { 1 } }
+    if args.len() == 2 && args[0] == "client" {
+        let port = std.num.parse_u16(args[1]) ?? 0u16
+        if port == 0 { std.sys.Stdio.eprintln("Invalid daemon port"); return 2 }
+        return client(port)
+    }
+    let export_config = args.len() > 0 && args[0] == "export"
+    let validate = export_config || (args.len() > 0 && args[0] == "validate")
+    let server = args.len() > 0 && args[0] == "daemon"
+    let base = if validate { 2u64 } else if server { 4u64 } else { 3u64 }
+    let local = args.len() > base && args[base] == "--local"
+    let port = if server && args.len() >= base { std.num.parse_u16(args[3]) ?? 0u16 } else { 0u16 }
+    let valid = if validate { args.len() == 2 || (args.len() == 3 && local) } else {
+        (args.len() == base || (local && (args.len() == base + 1 || (args.len() == base + 3 && args[base + 1] == "--smtp-demo")))) &&
+            (port != 0 || args[0] == "check" || args[0] == "watch" || args[0] == "monitor")
+    }
+    if !valid {
+        std.sys.Stdio.eprintln("usage: native validate|export CONFIG [--local] | client PORT | check|watch|monitor CONFIG DEMO.db | daemon CONFIG DEMO.db PORT [--local [--smtp-demo PORT]]")
+        return 2
+    }
+    let smtp = if args.len() == base + 3 { std.num.parse_u16(args[base + 2]) ?? 0u16 } else { 0u16 }
+    if args.len() == base + 3 && smtp == 0 { std.sys.Stdio.eprintln("Invalid SMTP port"); return 2 }
+    let input: Option<str> = try load_source(args[1])
+    let .Some(source) = move input else { std.sys.Stdio.eprintln("Could not load configuration"); return 2 }
+    let parsed: Option<Vec<Config>> = try config(source, local)
+    let .Some(checks) = move parsed else {
+        std.sys.Stdio.eprintln("Invalid or unsupported configuration (see demo.yaml)")
+        return 2
+    }
+    if export_config {
+        let doc = editor_doc(source) ?? return 2
+        let output = ""
+        export_mapping(doc, doc.root_id() ?? return 2, "", mut output) ?? return 2
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
+    let services = group(checks)
+    if validate {
+        std.sys.Stdio.write_out("Valid configuration: ${services.len()} services, ${checks.len()} checks.\n")?
+        return 0
+    }
+    if server && !(reconcile_incidents(args[2], services, true) ?? false) { std.sys.Stdio.eprintln("Cannot initialize incident database"); return 1 }
+    run(services, args[2], smtp, args[0], port, args[1], source, local, listener)
+}

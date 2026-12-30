@@ -1,0 +1,211 @@
+namespace dashboard
+
+priv fn form_action(mut d: FormState, a: FormAction) {
+    let i = a.index
+    d.copied = false
+    match a.edit {
+        "input" => form_input(mut d, a)
+        "upload" => {
+            if a.kind != "image/png" && a.kind != "image/jpeg" && a.kind != "image/webp" {
+                d.uploadError = "Choose a PNG, JPEG or WebP image. SVG uploads are not accepted."
+            } else if a.size > 2097152 { d.uploadError = "Images must be 2 MiB or smaller." }
+            else { d.uploading = true; d.upload = "Uploading…"; d.uploadError = "" }
+        }
+        "upload-failed" => { d.uploading = false; d.upload = ""; d.uploadError = a.error.clone() }
+        "icon" | "uploaded" => {
+            d.iconTouched = true
+            d.service.icon = a.id.clone()
+            d.upload = ""
+            if a.edit == "uploaded" { d.uploading = false; d.upload = "Uploaded as ${a.id} and selected." }
+        }
+        "copied" => d.copied = true
+        "add-check" => add_check(mut d, a.kind)
+        "remove-check" => {
+            if i < d.checks.len() {
+                let _ = d.tested.remove(d.checks[i].key)
+                let _ = try d.checks.remove(i)
+            }
+        }
+        "add-header" => {
+            let key = next_key(mut d)
+            if i < d.checks.len() { d.checks[i].headers.push(EditHeader { key, name: "", ref: EditSecret { env: .Some("") } }) }
+        }
+        "remove-header" => { if i < d.checks.len() { let _ = try d.checks[i].headers.remove(a.header) } }
+        "remove-token" => { if i < d.checks.len() { d.checks[i].check.token = .None } }
+        "add-window" => d.service.maintenance.push(EditWindow { start: a.start.clone(), end: a.end.clone(), repeat_weekly: false })
+        "remove-window" => { let _ = try d.service.maintenance.remove(i) }
+        "save" => { d.attempted = true; d.saveError = ""; d.savePaused = a.checked }
+        "failed" => { if a.status != 409 { d.saving = false; d.saveError = a.error.clone() } }
+        "saved" => d.saving = false
+        "machine-saved" => {
+            d.machineMode = "existing"
+            d.config.revision = a.revision.clone()
+            d.config.machines.insert(d.machineId.clone(), [])
+            d.config.names.insert(d.machineId.clone(), d.newMachine.name.clone())
+        }
+        "compare" => {
+            d.saving = false
+            d.retry = a.config.clone()
+            d.latest = ""
+            if a.config is .Some(config) {
+                if !config.writable { d.retry = .None; d.conflict = "Configuration is now read-only."; return }
+            }
+            if a.error != "" { d.conflict = a.error.clone() }
+            else if a.raw == d.original { d.conflict = "Other configuration changed." }
+            else {
+                d.conflict = "This service changed. Compare the latest version before saving."
+                d.latest = if a.raw == "" { "The service no longer exists." } else { draft_yaml(d.serviceId, a.raw) }
+            }
+        }
+        "rebase" => {
+            if d.retry is .Some(config) { d.config = config.clone(); d.retry = .None; d.conflict = ""; d.latest = "" }
+        }
+        _ => {}
+    }
+}
+
+priv fn icon_key(s: str) -> str {
+    let text = std.text.ascii_lower_str(s)
+    let out = ""
+    for i in 0..text.len() { if std.text.is_ascii_alnum(text.byte(i)) { out.push(text[i..i+1]) } }
+    move out
+}
+
+priv fn form_icons(mut d: FormState, a: FormAction, mut suggestions: Vec<Choice>, mut matches: Vec<Choice>) {
+    let auto = !d.iconTouched && (a.name == "service.name" || a.name == "serviceId")
+    let exact: Vec<str> = [icon_key(d.service.name), icon_key(d.serviceId)]
+    let query = std.text.ascii_lower_str(d.query.trim())
+    let words: Vec<str> = []
+    for s in [d.service.name.clone(), d.serviceId.clone()] {
+        let parts = s.replace("_", " ").replace("/", " ").replace("-", " ").split(" ")
+        parts.push(s.clone())
+        for part in parts { let word = icon_key(part); if word.len() >= 3 { words.push(move word) } }
+    }
+    let ranked: Vec<Vec<Choice>> = [[], [], [], []]
+    let chosen = ""
+    for icon in a.icons {
+        if query != "" && matches.len() < 36 && (std.text.ascii_lower_str(icon.name).contains(query) || std.text.ascii_lower_str(icon.id).contains(query)) { matches.push(icon.clone()) }
+        if icon.id.starts_with("upload:") { continue }
+        let id = icon_key(icon.id)
+        let name = icon_key(icon.name)
+        if auto && chosen == "" && ((id != "" && exact.contains(id)) || (name != "" && exact.contains(name))) { chosen = icon.id.clone() }
+        let score = 0u64
+        for w in words {
+            if id == w || name == w { score = 3; break }
+            if id.starts_with(w) || name.starts_with(w) || w.starts_with(id) { score = 2 }
+            else if score == 0 && (id.contains(w) || name.contains(w)) { score = 1 }
+        }
+        if score > 0 && ranked[score].len() < 6 { ranked[score].push(icon.clone()) }
+    }
+    if auto { d.service.icon = if chosen == "" { "server" } else { move chosen } }
+    for i in [3u64, 2u64, 1u64] {
+        for icon in ranked[i] { if suggestions.len() < 6 { suggestions.push(icon.clone()) } }
+    }
+    if !suggestions.is_empty() || d.service.icon != "server" { suggestions.push(Choice { id: "server", name: "Generic server" }) }
+}
+
+priv fn probe_actions(mut d: FormState, a: FormAction, probes: Map<str,str>) -> str {
+    let selected = Map.new<str,str>()
+    for i in 0..d.checks.len() {
+        let key = d.checks[i].key.clone()
+        let json = probes.get(key) ?? continue
+        let fingerprint = "${std.json.encode(d.checks[i].id)}:$json"
+        if a.edit == "test-all" || (a.edit == "test" && a.index == i) {
+            selected.insert(key.clone(), json.clone())
+            d.tested.insert(key.clone(), fingerprint.clone())
+            d.checks[i].r#test = .Some(EditTest { busy: true, at: a.at, edited: false, error: "" })
+        }
+        if d.checks[i].r#test is .Some(t) {
+            let status = t.clone()
+            if a.edit == "results" && a.keys.contains(key) && a.at == t.at {
+                status.busy = false
+                status.result = a.results.lookup(key)
+                status.error = if a.error != "" { a.error.clone() } else if status.result.is_none() { "No result returned for this check." } else { "" }
+            }
+            status.edited = (d.tested.get(key) ?? "") != fingerprint
+            d.checks[i].r#test = .Some(status)
+        }
+    }
+    wire_object(selected)
+}
+
+priv fn form_view(d: FormState, a: FormAction, service: str, dirty: bool, errors: Map<str,str>, suggestions: Vec<Choice>, matches: Vec<Choice>) -> Draft {
+    let ids = d.config.machines.keys()
+    ids.sort()
+    let machines: Vec<Choice> = []
+    let dependencies = d.service.depends_on.clone()
+    for id in ids {
+        let name = d.config.names.get(id) ?? ""
+        machines.push(Choice { id: id.clone(), name: if name == "" { id.clone() } else { name.clone() } })
+        for sid in d.config.machines.get(id) ?? continue {
+            let path = "$id/$sid"
+            if path != "${d.machineId}/${d.serviceId}" && !dependencies.contains(path) { dependencies.push(move path) }
+        }
+    }
+    dependencies.sort()
+    let prefix = "machines/${d.machineId}/services/${d.serviceId}"
+    let sources: Vec<EditSource> = []
+    let paths = d.config.sources.keys()
+    paths.sort()
+    for path in paths {
+        if path == prefix || path.starts_with("$prefix/") { sources.push(EditSource { path: path.clone(), file: d.config.sources.get(path) ?? continue }) }
+    }
+    let testing = false
+    for c in d.checks { if c.r#test is .Some(t) { if t.busy { testing = true } } }
+    let iconName = if d.service.icon == "server" { "Generic server" } else { d.service.icon.clone() }
+    for icon in a.icons { if icon.id == d.service.icon { iconName = icon.name.clone(); break } }
+    Draft { isNew: d.isNew, machineMode: d.machineMode.clone(), machineId: d.machineId.clone(), newMachine: d.newMachine.clone(),
+        serviceId: d.serviceId.clone(), service: d.service.clone(), checks: d.checks.clone(), defaults: d.config.defaults.clone(), machines,
+        dependencies, sources, errors: errors.clone(), yaml: draft_yaml(d.serviceId, service), revision: d.config.revision.clone(),
+        original: if d.title == "" { d.serviceId.clone() } else { d.title.clone() }, dirty, testing, saving: d.saving,
+        query: d.query.clone(), iconName, iconCount: a.icons.len().to_i64(), suggestions: suggestions.clone(), matches: matches.clone(),
+        upload: d.upload.clone(), uploading: d.uploading, uploadError: if d.uploadError == "" { a.catalogError.clone() } else { d.uploadError.clone() },
+        copied: d.copied, saveError: d.saveError.clone(), conflict: d.conflict.clone(), latest: d.latest.clone(), canRetry: d.retry.is_some() }
+}
+
+// Each output starts with the next state followed by a newline and the view.
+// The host keeps that first slice in Wasm memory for the next action. No
+// mutation of the previous slice: a larger-buffer retry must be idempotent.
+priv fn transition(previous: [u8], a: FormAction) -> str fails { std.json.Bad } {
+    let d = if a.edit == "load" {
+        let config = a.config ?? return "{}\n{\"missing\":true}"
+        if !config.writable { return "{}\n${std.json.encode(Editor { readonly: true, reason: (config.read_only_reason ?? "").clone() })}" }
+        if a.service != "" && a.raw == "" { return "{}\n{\"missing\":true}" }
+        open_form(a, config)?
+    } else { std.json.decode_bytes<FormState>(previous)? }
+    form_action(mut d, a)
+    let suggestions: Vec<Choice> = []
+    let matches: Vec<Choice> = []
+    form_icons(mut d, a, mut suggestions, mut matches)
+    let probes = Map.new<str,str>()
+    let service = wire_service(d, mut probes)?
+    let selected = probe_actions(mut d, a, probes)
+    let machine = if d.machineMode == "new" { wire_machine(d)? } else { "null" }
+    let fingerprint = "${std.json.encode(d.machineId)}:${std.json.encode(d.serviceId)}:$machine:$service"
+    if a.edit == "load" || a.edit == "saved" { d.initial = fingerprint.clone() }
+    let errors = if d.attempted { validate_draft(d, d.config.machines) } else { Map.new<str,str>() }
+    let save = "null"
+    let target = "services/${d.machineId}/${d.serviceId}"
+    if (a.edit == "save" || a.edit == "machine-saved") && errors.len() == 0 && d.conflict == "" && !d.uploading {
+        d.saving = true
+        let revision = std.json.encode(d.config.revision)
+        if d.machineMode == "new" {
+            save = "{\"path\":\"machines/${d.machineId}\",\"next\":\"machine-saved\",\"body\":{\"revision\":$revision,\"machine\":$machine}}"
+        } else {
+            let fields = wire_fields(service)?
+            fields.insert("paused", std.json.encode(d.savePaused))
+            save = "{\"path\":\"$target\",\"next\":\"saved\",\"body\":{\"revision\":$revision,\"service\":${wire_object(fields)}}}"
+        }
+    }
+    let destination = if a.edit == "saved" { "/$target" } else { "" }
+    let compare = a.edit == "failed" && a.status == 409
+    let view = form_view(d, a, service, d.initial != fingerprint, errors, suggestions, matches)
+    "${std.json.encode(d)}\n{\"draft\":${std.json.encode(view)},\"save\":$save,\"probes\":$selected,\"compare\":$compare,\"destination\":${std.json.encode(destination)}}"
+}
+
+@export("reduce_draft") pub fn reduce_draft(previous: [u8], input: [u8], mut output: [u8]) -> u32 {
+    let action = std.json.decode_bytes<FormAction>(input) ?? return 0
+    let text = transition(previous, action) ?? return 0
+    if text.len() <= output.len { for i in 0..text.len() { output[i] = text.byte(i) } }
+    text.len().to_u32()
+}

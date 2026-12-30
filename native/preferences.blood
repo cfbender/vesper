@@ -1,0 +1,142 @@
+namespace native
+
+priv struct Preferences {
+    id: str, revision: str, name: str, description: str, icon: str,
+    paused: bool, notifications: bool, depends: str, windows: str, checks: str,
+    note: str = "", busy: bool = false, dirty: bool = false, confirm: bool = false,
+    creating: bool = false, machines: Vec<str> = [], existing: Vec<str> = [],
+    machine: bool = false, site: str = "", host_service: str = "",
+    picker: bool = false, icons: Vec<IconEntry> = [], search: str = "", file: str = "", offset: u64 = 0,
+    forms: Vec<CheckForm> = [], current: u64 = 0, policy: bool = false,
+}
+
+priv enum ClientCommand { Control(str), Load(str), Save(Preferences), Test(Preferences), Report(str), SendTest(str), Icons(Preferences), Upload(Preferences) }
+
+priv fn preferences(source: str, id: str) -> Preferences fails { InvalidConfig } {
+    let d = editor_doc(source)?
+    let root = d.root_id() ?? fail InvalidConfig {}
+    if id.is_empty() {
+        let draft = Preferences { id: "", creating: true, revision: scalar(d, field(d, root, "revision")?)?,
+            name: "", description: "", icon: "server", paused: true, notifications: true, depends: "[]", windows: "[]",
+            checks: "{\"ready\":{\"kind\":\"http\",\"url\":\"https://example.invalid/\"}}" }
+        for (mid, m) in entries(d, root, "machines")? {
+            draft.machines.push(mid.clone())
+            for (sid, _) in entries(d, m, "services")? { draft.existing.push("$mid/$sid") }
+        }
+        return move draft
+    }
+    let parts = id.split("/")
+    if parts.len() == 1 {
+        let m = field(d, field(d, root, "machines")?, id)?
+        let host = if d.get(m, "host_service") is .Some(h) && !d.is_null(h) { scalar(d, h)? } else { "" }
+        return Preferences { id: id.clone(), machine: true, revision: scalar(d, field(d, root, "revision")?)?,
+            name: optional_text(d, m, "name", "")?, description: optional_text(d, m, "description", "")?,
+            site: optional_text(d, m, "site", "")?, host_service: host, icon: "", paused: false, notifications: false,
+            depends: "", windows: "", checks: "" }
+    }
+    if parts.len() != 2 { fail InvalidConfig {} }
+    let machine = field(d, field(d, root, "machines")?, parts[0])?
+    let s = field(d, field(d, machine, "services")?, parts[1])?
+    Preferences { id: id.clone(), revision: scalar(d, field(d, root, "revision")?)?,
+        name: optional_text(d, s, "name", "")?, description: optional_text(d, s, "description", "")?,
+        icon: optional_text(d, s, "icon", "server")?, paused: boolean(d, s, "paused", false)?,
+        notifications: boolean(d, s, "notifications", true)?,
+        depends: editor_value(d, field(d, s, "depends_on")?, "depends_on", true, false)?,
+        windows: editor_value(d, field(d, s, "maintenance")?, "maintenance", true, false)?,
+        checks: editor_value(d, field(d, s, "checks")?, "checks", true, false)? }
+}
+
+priv fn preferences_request(base: str, p: Preferences) -> Option<http.ClientRequest> {
+    if p.machine {
+        identifier(p.id, false) ?? return .None
+        let host = if p.host_service.is_empty() { "null" } else { std.json.encode(p.host_service) }
+        let machine = "{\"name\":${std.json.encode(p.name)},\"description\":${std.json.encode(p.description)},\"site\":${std.json.encode(p.site)},\"host_service\":$host,\"services\":{}}"
+        return .Some(http.ClientRequest.put("$base/api/machines/${p.id}").with_json_body("{\"revision\":${std.json.encode(p.revision)},\"machine\":$machine}"))
+    }
+    let ids = p.id.split("/")
+    if ids.len() != 2 || p.existing.contains(p.id) { return .None }
+    for id in ids { if (try identifier(id, false)) is .Err(_) { return .None } }
+    let body = "{\"name\":${std.json.encode(p.name)},\"description\":${std.json.encode(p.description)},"
+    body.push("\"icon\":${std.json.encode(p.icon)},\"paused\":${p.paused},\"notifications\":${p.notifications},")
+    body.push("\"depends_on\":${p.depends},\"maintenance\":${p.windows},\"checks\":${p.checks}}")
+    let rev = std.json.encode(p.revision)
+    if p.creating && !p.machines.contains(ids[0]) {
+        let machine = "{\"services\":{${std.json.encode(ids[1])}:$body}}"
+        return .Some(http.ClientRequest.put("$base/api/machines/${ids[0]}").with_json_body("{\"revision\":$rev,\"machine\":$machine}"))
+    }
+    .Some(http.ClientRequest.put("$base/api/services/${p.id}").with_json_body("{\"revision\":$rev,\"service\":$body}"))
+}
+
+priv fn load_preferences(base: str, id: str) -> Option<Preferences> needs { http.Client } {
+    let response = http.Client.execute(http.ClientRequest.get("$base/api/config")) ?? return .None
+    if response.status != 200 { return .None }
+    let text = response.text() ?? return .None
+    try preferences(text, id)
+}
+
+priv fn submit_preferences(base: str, p: Preferences, test_only: bool) -> str needs { http.Client } {
+    let csrf = http.Client.execute(http.ClientRequest.get("$base/api/csrf")) ?? return "Daemon unavailable"
+    let auth = csrf.json<Csrf>() ?? return "Could not authorize request"
+    let request = if test_only { http.ClientRequest.post("$base/api/draft/test").with_json_body("{\"checks\":${p.checks}}") }
+        else { preferences_request(base, p) ?? return "Choose a unique machine/service ID using letters, numbers, hyphens or underscores." }
+    request.headers.set("Origin", base) ?? return "Invalid origin"
+    request.headers.set("X-Vesper-CSRF", auth.token) ?? return "Invalid token"
+    request.timeout.total_ms = 30000
+    let response = http.Client.execute(request) ?? return "No confirmation. Reload before retrying a save."
+    if response.status != 200 { return (response.json<EditorError>() ?? EditorError { error: "Request failed" }).error.clone() }
+    if !test_only { return "" }
+    let d = editor_doc(response.text() ?? return "No results") ?? return "Invalid response"
+    let results = field(d, d.root_id() ?? return "No results", "results") ?? return "No results"
+    let passed = 0u64
+    for i in 0..d.pair_count(results) {
+        let item = d.at(results, i * 2 + 1) ?? continue
+        if boolean(d, item, "healthy", false) ?? false { passed += 1 }
+    }
+    "Draft: $passed of ${d.pair_count(results)} checks passed. Push checks wait for a heartbeat."
+}
+
+priv fn draw_preferences(mut v: ui.View<Msg>, p: Preferences, action: ui.StyleId, hint: ui.StyleId, accent: ui.StyleId) {
+    let input = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(9.0), bg: .Some(ui.Color.from_rgb(0x352530, 1.0)), ..label(14.0, ui.FACE_REGULAR, 0xfff2e9) })
+    if p.picker { draw_picker(mut v, p, action, input, hint); return }
+    if !p.forms.is_empty() { draw_checks(mut v, p, action, input, hint, accent); return }
+    v.row("heading", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        if p.creating {
+            v.text("title", "New service", accent)
+            v.field("id", "machine/service", p.id, ui.FieldSpec { style: input, w: .fixed(335.0) }, |move val| Msg.Edit(8, move val))
+        } else {
+            v.text("title", if p.machine { "Edit machine   /   ${p.id}" } else { "Edit service   /   ${p.id}" }, accent)
+            if !p.machine && !p.dirty && !p.busy { v.button_box("machine", "Edit machine", .fixed(135.0), .fixed(38.0), action, Msg.Machine) }
+        }
+        v.spacer("space", .Fill, .Hug)
+        if !p.busy { v.button_box("cancel", if p.confirm { "Discard changes" } else { "Cancel" }, .fixed(145.0), .fixed(38.0), action, Msg.Cancel) }
+    }
+    let names: Vec<str> = ["Display name", "Description", "Icon ID", "Dependencies · JSON list", "Maintenance · JSON list", "Named checks · JSON object"]
+    let values = [p.name.clone(), p.description.clone(), p.icon.clone(), p.depends.clone(), p.windows.clone(), p.checks.clone()]
+    if p.machine { names[2] = "Site"; names[3] = "Host service ID (optional)"; values[2] = p.site.clone(); values[3] = p.host_service.clone() }
+    let count = if p.machine { 4u64 } else { names.len() }
+    for i in 0..count {
+        v.col("field$i", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("title", names[i], hint)
+            v.row("entry", ui.Box { gap: 8.0 }) { mut v =>
+                v.field("value", names[i], values[i], ui.FieldSpec { style: input, h: .fixed(38.0) }, |move val| Msg.Edit(i, move val))
+                if i == 2 && !p.machine && !p.busy { v.button_box("icons", "Choose icon", .fixed(136.0), .fixed(38.0), action, Msg.Icons) }
+                if i == 5 && !p.busy { v.button_box("checks", "Edit checks", .fixed(136.0), .fixed(38.0), action, Msg.Form(.Open)) }
+            }
+        }
+    }
+    v.row("options", ui.Box { gap: 10.0 }) { mut v =>
+        if p.machine {
+            if !p.busy { v.button_box("save", "Save machine", .Fill, .fixed(40.0), action, Msg.Submit(false)) }
+            return
+        }
+        v.button_box("pause", if p.paused { "Paused" } else { "Monitoring" }, .Fill, .fixed(40.0), action, Msg.Edit(6, ""))
+        v.button_box("notify", if p.notifications { "Notifications on" } else { "Notifications off" }, .Fill, .fixed(40.0), action, Msg.Edit(7, ""))
+        if !p.busy {
+            v.button_box("test", "Test checks", .Fill, .fixed(40.0), action, Msg.Submit(true))
+            v.button_box("save", "Save service", .Fill, .fixed(40.0), action, Msg.Submit(false))
+        }
+    }
+    v.text("note", if p.busy { "Waiting for daemon…" } else if !p.note.is_empty() { p.note.clone() }
+        else if p.creating { "Enter machine/service above. Saving also creates the machine if it does not exist." }
+        else { "Changes stay local until you save. Use secret references, never literal credentials." }, hint)
+}

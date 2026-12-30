@@ -1,0 +1,97 @@
+namespace dashboard
+
+@derive(std.Json) priv struct Preferences {
+    view: Settings = Settings {}, configVersion: u64 = 0, loading: bool = false, catalog: Vec<NotificationKind> = [],
+}
+@derive(std.Json) priv struct ConfigSummary {
+    writable: bool, read_only_reason: Option<str> = .None, defaults: Policy, network: NetworkPolicy, sources: Map<str,str>,
+}
+
+priv fn load_config(mut d: Dashboard, mut f: Frame) {
+    d.sequence += 1
+    d.prefs.configVersion = d.sequence
+    f.requests.push(Request { kind: "config", path: "config", version: d.sequence })
+}
+
+priv fn choose_kind(mut p: Preferences, kind: str) {
+    p.view.selected = p.catalog.get_cloned(0)
+    for k in p.catalog { if k.kind == kind { p.view.selected = .Some(k.clone()); break } }
+}
+
+priv fn settings_input(mut d: Dashboard, a: Input, mut f: Frame) {
+    match a.action {
+        "kinds" => {
+            if d.prefs.loading || d.prefs.view.kinds.is_some() { return }
+            d.prefs.loading = true
+            f.requests.push(Request { kind: "kinds", path: "notifications/kinds", version: d.visit })
+        }
+        "select-kind" => choose_kind(mut d.prefs, a.value)
+        "reload" => {
+            if d.prefs.view.reload.busy { return }
+            d.prefs.view.reload = SettingsAction { busy: true }
+            f.requests.push(Request { kind: "reload", path: "config/reload", post: true, version: d.visit })
+        }
+        "test-channel" => {
+            if !valid_token(a.channel, "-_") { return }
+            let next = SettingsAction { id: a.channel.clone(), busy: true }
+            let found = false
+            for i in 0..d.prefs.view.tests.len() {
+                if d.prefs.view.tests[i].id != a.channel { continue }
+                if d.prefs.view.tests[i].busy { return }
+                d.prefs.view.tests[i] = next.clone()
+                found = true
+            }
+            if !found { d.prefs.view.tests.push(move next) }
+            f.requests.push(Request { kind: "test-channel", path: "notifications/${a.channel}/test", post: true, version: d.visit, id: a.channel.clone() })
+        }
+        _ => {}
+    }
+}
+
+priv fn settings_response(mut d: Dashboard, a: Input, data: std.json.Cursor, mut f: Frame) {
+    let r = a.request
+    if r.kind == "reload" && a.error == "" { poll(mut d, mut f) }
+    if d.route != "/settings" { return }
+    if r.kind == "config" {
+        if r.version != d.prefs.configVersion { return }
+        // A GET started on page entry can finish while the reload POST is pending.
+        if d.prefs.view.reload.message.is_some() { d.prefs.view.reload.busy = false }
+        if a.error != "" { d.prefs.view.error = .Some(a.error.clone()); return }
+        d.prefs.view.error = .Some("Invalid configuration response")
+        let c = data.decode<ConfigSummary>() ?? return
+        let sources = Set.new<str>()
+        for key in c.sources.keys() { let _ = sources.insert(c.sources.get(key) ?? continue) }
+        let files = sources.items()
+        files.sort()
+        d.prefs.view.config = .Some(SettingsConfig { writable: c.writable, read_only_reason: c.read_only_reason.clone(), defaults: c.defaults.clone(), network: c.network.clone(), sources: files })
+        d.prefs.view.error = .None
+        return
+    }
+    if r.version != d.visit { return }
+    if r.kind == "kinds" {
+        d.prefs.loading = false
+        if a.error != "" { d.prefs.view.kinds_error = .Some(a.error.clone()); return }
+        d.prefs.view.kinds_error = .Some("Invalid provider catalog")
+        let kinds = data.field("kinds") ?? return
+        let catalog = kinds.decode<Vec<NotificationKind>>() ?? return
+        let names: Vec<KindName> = []
+        for k in catalog { names.push(KindName { kind: k.kind.clone(), name: k.name.clone() }) }
+        names.sort_by(|x, y| std.text.cmp(std.text.ascii_lower_str(x.name), std.text.ascii_lower_str(y.name)))
+        d.prefs.catalog = move catalog
+        d.prefs.view.kinds = .Some(names)
+        d.prefs.view.kinds_error = .None
+        choose_kind(mut d.prefs, "telegram")
+        return
+    }
+    let result = SettingsAction { id: r.id.clone() }
+    if a.error != "" { result.error = .Some(a.error.clone()) }
+    else { result.message = .Some(data.str_or("message", "") ?? "") }
+    if r.kind == "reload" {
+        if a.error == "" { result.busy = true; load_config(mut d, mut f) }
+        d.prefs.view.reload = move result
+    } else if r.kind == "test-channel" {
+        for i in 0..d.prefs.view.tests.len() {
+            if d.prefs.view.tests[i].id == r.id { d.prefs.view.tests[i] = move result; break }
+        }
+    }
+}

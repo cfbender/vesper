@@ -1,0 +1,5 @@
+Package {
+    name: "dashboard"
+    entry: "dashboard.render"
+    ffi: .Some { value: Ffi { symbols: ["render", "reduce_draft", "open_dashboard", "reduce_dashboard", "close_dashboard"] } }
+}

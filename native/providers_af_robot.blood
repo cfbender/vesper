@@ -1,0 +1,49 @@
+namespace native
+
+priv fn af_sign(key: str, text: str) -> Option<str> needs { OpenSSL } {
+    let digest = hmac256(std.bytes.of_str(key), std.bytes.of_str(text)) ?? return .None
+    .Some(std.enc.base64_str(digest, .Standard))
+}
+
+priv fn af_robot(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    let url = s.get("webhook_url") ?? return .None
+    if kind == "feishu" {
+        let color = if m.status == "up" { "green" } else if m.status == "test" { "blue" } else { "red" }
+        let data = "{\"msg_type\":\"interactive\",\"card\":{\"config\":{\"wide_screen_mode\":true},\"header\":{\"title\":{\"tag\":\"plain_text\",\"content\":${std.json.encode(m.title)}},\"template\":\"$color\"},"
+        data.push("\"elements\":[{\"tag\":\"div\",\"text\":{\"tag\":\"plain_text\",\"content\":${std.json.encode(m.line)}}},{\"tag\":\"action\",\"actions\":[{\"tag\":\"button\",\"text\":{\"tag\":\"plain_text\",\"content\":\"Open in Vesper\"},\"type\":\"primary\",\"url\":${std.json.encode(m.link)}}]}]}")
+        if s.lookup("secret") is .Some(secret) {
+            let at = std.time.parse_rfc3339(m.at) ?? return .None
+            let timestamp = at.ns / 1000000000
+            let sign = af_sign("$timestamp\n$secret", "") ?? return .None
+            data.push(",\"timestamp\":\"$timestamp\",\"sign\":\"$sign\"")
+        }
+        data.push("}")
+        return .Some(provider_json(url, data))
+    }
+    let at = std.time.parse_rfc3339(m.at) ?? return .None
+    let timestamp = at.ns / 1000000
+    let secret = s.get("secret_key") ?? return .None
+    let sign = af_sign(secret, "$timestamp\n$secret") ?? return .None
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push("timestamp=$timestamp&sign=${form_value(sign)}")
+    let mode = s.get("mentioning") ?? "nobody"
+    let all = mode == "everyone"
+    let text = "### ${m.title}\n\n${m.line}\n\n[Open in Vesper](${m.link})"
+    let mobiles = ""
+    let users = ""
+    if mode == "specify-mobiles" || mode == "specify-users" {
+        let key = if mode == "specify-mobiles" { "mobile_list" } else { "user_list" }
+        let list = s.get(key) ?? return .None
+        let mentions = ""
+        for item in list.split(",") {
+            let id = item.trim()
+            if id.is_empty() { return .None }
+            if mentions.is_empty() { text.push("\n\n") } else { text.push(" "); mentions.push(",") }
+            text.push("@$id")
+            mentions.push(std.json.encode(id))
+        }
+        if mentions.is_empty() { return .None }
+        if mode == "specify-mobiles" { mobiles = move mentions } else { users = move mentions }
+    } else if !all && mode != "nobody" { return .None }
+    .Some(provider_json(url, "{\"msgtype\":\"markdown\",\"markdown\":{\"title\":${std.json.encode(m.title)},\"text\":${std.json.encode(text)}},\"at\":{\"isAtAll\":$all,\"atMobiles\":[$mobiles],\"atUserIds\":[$users]}}"))
+}

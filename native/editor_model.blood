@@ -1,0 +1,109 @@
+namespace native
+
+// The editor deals in *configured* values, not effective probe settings. In
+// particular an inherited interval must round-trip as null, not as an override.
+priv fn editor_schema(kind: str) -> str {
+    match kind {
+        "defaults" => "{interval_seconds: 30, timeout_seconds: 5, failure_threshold: 3, recovery_threshold: 2, stale_after_seconds: 90}"
+        "network" => "{allowed_cidrs: [], max_concurrent: 16, max_response_bytes: 1048576, private_ca_file: null}"
+        "machines" => "{name: '', site: '', description: '', host_service: null, services: {}}"
+        "services" => "{name: '', icon: server, description: '', paused: false, notifications: true, depends_on: [], maintenance: [], checks: {}}"
+        "maintenance" => "{start: '', end: '', repeat_weekly: false}"
+        "checks" => "{kind: http, name: '', enabled: true, url: null, host: null, port: null, expected_status: 200, body_contains: null, headers: {}, follow_redirects: false, token: null, expected_interval_seconds: 300, grace_seconds: 60, interval_seconds: null, timeout_seconds: null, failure_threshold: null, recovery_threshold: null, stale_after_seconds: null}"
+        _ => "{}"
+    }
+}
+
+priv fn editor_doc(source: str) -> yaml.Doc fails { InvalidConfig } {
+    let opts = yaml.Options.default()
+    opts.allow_duplicate_keys = false
+    opts.max_depth = 64
+    let d = yaml.parse_with(source, opts) ?? fail InvalidConfig {}
+    for i in 0..d.node_count() {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if d.anchor(id).is_some() || d.tag(id).is_some() || d.kind(id) is .Alias { fail InvalidConfig {} }
+    }
+    move d
+}
+
+priv fn editor_key(d: yaml.Doc, node: yaml.NodeId, index: u64) -> str fails { InvalidConfig } {
+    scalar(d, d.at(node, index * 2) ?? fail InvalidConfig {})?
+}
+
+priv fn editor_string(d: yaml.Doc, node: yaml.NodeId, strict: bool) -> str fails { InvalidConfig } {
+    if strict && !(d.scalar_style(node) is .Double) { fail InvalidConfig {} }
+    std.json.encode(scalar(d, node)?)
+}
+
+priv fn editor_value(d: yaml.Doc, node: yaml.NodeId, key: str, compact: bool, strict: bool) -> str fails { InvalidConfig } {
+    if key == "depends_on" || key == "maintenance" || key == "allowed_cidrs" {
+        if !(d.kind(node) is .Seq) { fail InvalidConfig {} }
+        let items: Vec<str> = []
+        for i in 0..d.child_count(node) {
+            let item = d.at(node, i) ?? fail InvalidConfig {}
+            if key == "maintenance" { items.push(editor_object(d, item, key, compact, strict)?) }
+            else { items.push(editor_string(d, item, strict)?) }
+        }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    if key == "services" || key == "checks" || key == "machines" || key == "headers" || key == "token" {
+        if !(d.kind(node) is .Map) { fail InvalidConfig {} }
+        let items: Vec<str> = []
+        for i in 0..d.pair_count(node) {
+            let id = editor_key(d, node, i)?
+            let child = field(d, node, id)?
+            let value = if key == "token" { editor_string(d, child, strict)? }
+                else if key == "headers" { editor_value(d, child, "token", compact, strict)? }
+                else { editor_object(d, child, key, compact, strict)? }
+            items.push("${std.json.encode(id)}: $value")
+        }
+        return "{${std.text.join(items, ", ")}}"
+    }
+    if key == "paused" || key == "notifications" || key == "enabled" || key == "follow_redirects" || key == "repeat_weekly" {
+        return std.json.encode(d.as_bool(node) ?? fail InvalidConfig {})
+    }
+    if key.ends_with("_seconds") || key.ends_with("_threshold") || key.starts_with("max_") || key == "port" || key == "expected_status" {
+        return std.json.encode(d.as_u64(node) ?? fail InvalidConfig {})
+    }
+    editor_string(d, node, strict)?
+}
+
+priv fn editor_object(d: yaml.Doc, node: yaml.NodeId, kind: str, compact: bool, strict: bool) -> str fails { InvalidConfig } {
+    let schema = editor_doc(editor_schema(kind))?
+    let root = schema.root_id() ?? fail InvalidConfig {}
+    if !(d.kind(node) is .Map) { fail InvalidConfig {} }
+    for i in 0..d.pair_count(node) {
+        let _ = field(schema, root, editor_key(d, node, i)?)?
+    }
+    let pairs: Vec<str> = []
+    for i in 0..schema.pair_count(root) {
+        let key = editor_key(schema, root, i)?
+        let default_node = field(schema, root, key)?
+        let fallback = if schema.is_null(default_node) { "null" } else { editor_value(schema, default_node, key, false, false)? }
+        let value = fallback.clone()
+        if d.get(node, key) is .Some(v) {
+            if !d.is_null(v) || fallback != "null" { value = editor_value(d, v, key, compact, strict)? }
+        }
+        if compact && value == fallback && key != "kind" && key != "services" { continue }
+        pairs.push("${std.json.encode(key)}: $value")
+    }
+    "{${std.text.join(pairs, ", ")}}"
+}
+
+@derive(std.Json) priv struct EditorChannel { id: str, kind: str, kind_name: str }
+
+priv fn editor_channels(d: yaml.Doc, root: yaml.NodeId) -> Vec<EditorChannel> fails { InvalidConfig } {
+    if d.get(root, "telegram").is_some() { return [EditorChannel { id: "telegram", kind: "telegram", kind_name: "Telegram" }] }
+    let result: Vec<EditorChannel> = []
+    if d.get(root, "notifications") is .Some(n) && d.get(n, "channels") is .Some(channels) {
+        for i in 0..d.pair_count(channels) {
+            let id = editor_key(d, channels, i)?
+            let kind = scalar(d, field(d, field(d, channels, id)?, "kind")?)?
+            let kind_name = match kind {
+                "smtp" => "Email (SMTP)", "telegram" => "Telegram", "webhook" => "Webhook", _ => kind.clone()
+            }
+            result.push(EditorChannel { id, kind, kind_name })
+        }
+    }
+    move result
+}

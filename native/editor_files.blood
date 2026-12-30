@@ -1,0 +1,184 @@
+namespace native
+
+// Resolve a logical field to the file that owns it and a path within that
+// file. A collection's _index may itself contain inline entries.
+priv fn editor_location(tree: DiscoverySnapshot, path: str) -> (str, str) fails { InvalidConfig } {
+    let dir = ""
+    let rest = path.clone()
+    let depth = 0u64
+    while !rest.is_empty() {
+        let pair: Option<std.text.Pair> = try std.text.split_once(rest, "/")
+        let key = if pair is .Some(p) { p.before.clone() } else { rest.clone() }
+        identifier(key, false)?
+        let name = "$dir$key"
+        let tail = if pair is .Some(p) { p.after.clone() } else { "" }
+        if tree.files.contains("$name.yaml") { return ("$name.yaml", move tail) }
+        if tree.dirs.contains(name) {
+            dir = "$name/"
+            rest = move tail
+            depth += 1
+            continue
+        }
+        let index = "${dir}_index.yaml"
+        if depth % 2 == 1 {
+            if tree.files.lookup(index) is .Some(text) {
+                let d = editor_doc(text)?
+                if d.root_id() is .Some(root) && d.get(root, key).is_some() { return (move index, move rest) }
+            }
+            return ("$name.yaml", move tail)
+        }
+        return (move index, move rest)
+    }
+    ("${dir}_index.yaml", "")
+}
+
+priv fn editor_sources(d: yaml.Doc, node: yaml.NodeId, tree: DiscoverySnapshot, single: str, prefix: str, depth: u64, mut sources: Map<str, str>) fails { InvalidConfig } {
+    for i in 0..d.pair_count(node) {
+        let key = editor_key(d, node, i)?
+        let path = "$prefix$key"
+        let collection = (depth == 0 && key == "machines") || (depth == 2 && key == "services") || (depth == 4 && key == "checks")
+        if !collection && (depth == 0 || depth % 2 == 1) {
+            let file = single.clone()
+            if single.is_empty() {
+                let (owner, _) = editor_location(tree, path)?
+                file = if tree.dirs.contains(path) && !tree.files.contains(owner) { "$path/" } else { owner.clone() }
+            }
+            sources.insert(path.clone(), move file)
+        }
+        if collection || depth == 1 || depth == 3 {
+            editor_sources(d, field(d, node, key)?, tree, single, "$path/", depth + 1, mut sources)?
+        }
+    }
+}
+
+@derive(Copy) priv struct EditorConflict {}
+
+// Publish through pinned parent descriptors. An empty replacement is a
+// deletion of a check file, never a request to flatten its parent directory.
+priv fn editor_publish(fd: std.os.Fd, path: str, before: Option<str>, after: str, filename: str, source: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidConfig, std.Malformed, EditorConflict }
+{
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) || std.sys.Fs.native_fd(fd).is_none() { fail InvalidConfig {} }
+    let parent = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    let split: Option<std.text.Pair> = try std.text.split_once(path, "/")
+    if split is .Some(pair) {
+        identifier(pair.before, false)?
+        let child = std.sys.Fs.open("$parent/${pair.before}", .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move child) }
+        editor_publish(child, pair.after, before, after, filename, source)?
+        return
+    }
+    let target = "$parent/$path"
+    let (pid, seed) = std.sys.Fs.temp_seed(path)
+    let tmp = "$parent/.vesper-$pid-$seed"
+    let mode = 384u32
+    if before.is_some() {
+        let info = std.sys.Fs.lstat(target)?
+        if !(info.kind is .File) || info.mode & 146u16 == 0 { fail InvalidConfig {} }
+        mode = info.mode.to_u32() & 438u32
+    }
+    if after.is_empty() {
+        if load_source(filename)? != source { fail EditorConflict {} }
+        discovery_publish(fd, path, before, after)?
+        std.sys.Fs.sync(fd, .Stable)?
+        return
+    }
+    let stage = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)?
+    defer { std.sys.Fs.close_quiet(move stage); let _ = (try std.sys.Fs.remove(tmp)).ok() }
+    std.sys.Fs.write_all(stage, std.bytes.of_str(after))?
+    std.sys.Fs.sync(stage, .Stable)?
+    if load_source(filename)? != source { fail EditorConflict {} }
+    if before is .Some(original) {
+        if std.sys.Fs.read_regular_bounded_nofollow(target, 1048576)?.to_str()? != original { fail EditorConflict {} }
+        std.sys.Fs.rename(tmp, target)?
+    } else {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(target))?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn editor_file_parts(filename: str) -> (str, str) {
+    let pair: Option<std.text.Pair> = try std.text.rsplit_once(filename, "/")
+    if pair is .Some(p) { return (if p.before.is_empty() { "/" } else { p.before.clone() }, p.after.clone()) }
+    (".", filename.clone())
+}
+
+priv fn editor_save(filename: str, source: str, local: bool, changes: Vec<EditorChange>) -> str
+    needs { OpenSSL, std.sys.Fs } fails { std.sys.IoError, InvalidConfig, std.Malformed, EditorConflict }
+{
+    let single = std.sys.Fs.lstat(filename)?.kind is .File
+    let (parent, leaf) = editor_file_parts(filename)
+    let fd = std.sys.Fs.open(if single { parent.clone() } else { filename.clone() }, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail InvalidConfig {} }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if load_source(filename)? != source { fail EditorConflict {} }
+    if changes.is_empty() { return revision(source) }
+    if changes.len() > 128 { fail InvalidConfig {} }
+    let tree = DiscoverySnapshot {}
+    if single { tree.files.insert(leaf.clone(), source.clone()) }
+    else { discovery_snapshot(fd, "", 0, mut tree)? }
+    let edits = Map.new<str, str>()
+    let merged = source.clone()
+    for change in changes {
+        let (owner, inside) = if single { (leaf.clone(), change.path.clone()) } else { editor_location(tree, change.path)? }
+        let edited = edits.get(owner) ?? (tree.files.get(owner) ?? "")
+        if inside.is_empty() {
+            if change.value.is_empty() {
+                if !tree.files.contains(owner) || !change.path.contains("/checks/") || edited.contains("#") { fail InvalidConfig {} }
+                edited = ""
+            } else {
+                if tree.files.contains(owner) { fail InvalidConfig {} }
+                edited = "${change.value}\n"
+            }
+        } else { edited = editor_patch(edited, inside, change.value)? }
+        edits.insert(owner.clone(), edited.clone())
+        if single { merged = move edited }
+        if !single {
+            let d = editor_doc(merged)?
+            merged = editor_render(d, d.root_id() ?? fail InvalidConfig {}, change.path, change.value)?
+        }
+    }
+    let files: Vec<str> = []
+    for file in edits.keys() {
+        files.push(file.clone())
+        let edited = edits.get(file) ?? fail InvalidConfig {}
+        if edited.len() > 1048576 { fail InvalidConfig {} }
+        if single { continue }
+        if tree.files.lookup(file) is .Some(old) { tree.budget.bytes -= old.len() }
+        else { tree.budget.entries += 1 }
+        tree.budget.bytes += edited.len()
+        if edited.is_empty() { continue }
+        let check = editor_doc(edited)?
+        let keys = Set.new<str>()
+        let output = ""
+        emit_items(check, check.root_id() ?? fail InvalidConfig {}, mut keys, mut output)?
+    }
+    if tree.budget.bytes > 16777216 || tree.budget.entries > 10000 { fail InvalidConfig {} }
+    let _ = config(merged, local) ?? fail InvalidConfig {}
+    files.sort()
+    let current = source.clone()
+    let published = 0u64
+    let complete = false
+    // A reader using the root lock observes the entire batch. Roll back in
+    // reverse order only if each destination still has our published bytes.
+    defer {
+        if !complete {
+            while published > 0 {
+                published -= 1
+                let path = files[published]
+                let body = edits.get(path) ?? ""
+                let expected: Option<str> = if body.is_empty() { .None } else { .Some(body.clone()) }
+                let _ = (try discovery_publish(fd, path, expected, tree.files.get(path) ?? "")).ok()
+            }
+        }
+    }
+    for file in files {
+        editor_publish(fd, file, tree.files.lookup(file), edits.get(file) ?? fail InvalidConfig {}, filename, current)?
+        published += 1
+        current = load_source(filename)?
+    }
+    let _ = config(current, local) ?? fail InvalidConfig {}
+    complete = true
+    revision(current)
+}

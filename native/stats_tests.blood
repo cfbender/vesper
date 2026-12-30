@@ -1,0 +1,90 @@
+namespace native
+
+test "stats use raw last hour, whole UTC hours and passing latency only" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        let c = checks[0]
+        let db = bsqlite.Database.open_rw("/stats")?
+        defer bsqlite.Database.close(move db)
+        begin_store(mut db)?
+        append_sample(mut db, c, Observation { at: 3599, code: 200, pass: true, ms: 31, message: "old" }, false)?
+        append_sample(mut db, c, Observation { at: 82800, code: 200, pass: true, ms: 4, message: "previous" }, false)?
+        append_sample(mut db, c, Observation { at: 86400, code: 503, pass: false, ms: 99, message: "failed" }, false)?
+        append_sample(mut db, c, Observation { at: 86401, code: 200, pass: true, ms: 2, message: "up" }, false)?
+        append_sample(mut db, c, Observation { at: 86402, code: 200, pass: true, ms: 7, message: "up" }, false)?
+        let _ = db.exec("COMMIT")?
+        let stats = check_stats("/stats", c.key, 86500)?
+        assert stats.windows.len() == 5
+        assert stats.windows[0].passes == 2 && stats.windows[0].failures == 1
+        assert (stats.windows[0].latency_avg_ms ?? 0.0) == 4.5
+        assert stats.windows[1].passes == 3 && stats.windows[1].failures == 1
+        assert stats.windows[2].passes == 4 && stats.windows[4].passes == 4
+        assert stats.hours.len() == 3 && stats.hours[0].hour == "1970-01-01T00:00:00.000Z"
+        assert (stats.hours[2].latency_min_ms ?? 0) == 2 && (stats.hours[2].latency_max_ms ?? 0) == 7
+        assert stats.events.len() == 3 && stats.events[0].health == "healthy" && stats.events[1].message == "failed"
+        let response = stats_response("/stats", "empty")
+        assert response.status == 200
+        if response.body is .Text(json) { assert json.contains("\"latency_avg_ms\":null") } else { assert false }
+    }
+}
+
+test "stats distinguish a missed deadline from a heartbeat and suppress child mail" {
+    provide { OpenSSL, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let checks = config(single_check("url: 'http://10.1.2.129/'"), false)?
+        checks[0].kind = "push"
+        checks[0].depends = ["lab/router"]
+        let services = group(checks)
+        let service = services[0]
+        let heartbeat = Observation { at: 100, code: 2, pass: true, message: "ok" }
+        let (up, _) = record(service, "/stats", [.Some(heartbeat)], .Scheduled, 25)?
+        assert up.health == "Healthy"
+        let db = bsqlite.Database.open_rw("/stats")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO outages VALUES(NULL,'lab/router','start',NULL)")?
+        let missing = Observation { at: 300, code: -3, pass: false, message: "missing" }
+        let (down, mail) = record(service, "/stats", [.Some(missing)], .Scheduled, 25)?
+        assert down.open && down.health == "Down" && mail is .None
+        assert down.readings[0].at == 100 && down.readings[0].code == -3
+        let recovered = Observation { at: 301, code: 2, pass: true, message: "back" }
+        let (again, _) = record(service, "/stats", [.Some(recovered)], .Scheduled, 25)?
+        assert !again.open && again.health == "Healthy"
+        let stats = check_stats("/stats", checks[0].key, 310)?
+        assert stats.events.len() == 3 && stats.events[1].health == "down"
+        assert stats.windows[0].passes == 2 && stats.windows[0].failures == 0
+        assert stats.windows[0].latency_avg_ms is .None && stats.hours[0].latency_max_ms is .None
+
+        let bad = Observation { at: 400, code: -2, pass: false, message: "unhealthy" }
+        let (failed, pending) = record(service, "/no-parent", [.Some(bad)], .Scheduled, 25)?
+        assert failed.open && failed.readings[0].at == 400 && pending is .Some(_)
+        let reported = check_stats("/no-parent", checks[0].key, 401)?
+        assert reported.windows[1].failures == 1 && reported.hours[0].latency_min_ms is .None
+    }
+}
+
+test "stats migration backfills before applying per-check retention" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/legacy")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            BEGIN;
+            CREATE TABLE samples(id INTEGER PRIMARY KEY, target TEXT, at INTEGER, code INTEGER, pass INTEGER,
+                ms INTEGER, streak INTEGER, down INTEGER, health TEXT, message TEXT, changed INTEGER, definition TEXT);
+            INSERT INTO samples VALUES(NULL,'a',40000001,200,1,9,1,0,'Healthy','ok',1,'');
+            """)?
+        for i in 0..9 {
+            let _ = db.exec("INSERT INTO samples SELECT NULL,target,at,code,pass,ms,streak,down,health,message,changed,definition FROM samples")?
+        }
+        let _ = db.exec("""
+            INSERT INTO samples VALUES(NULL,'a',1,503,0,99,-1,1,'Down','old',1,'');
+            INSERT INTO samples VALUES(NULL,'b',1,200,1,13,1,0,'Healthy','ok',1,'');
+            """)?
+        init_stats(mut db)?
+        assert integer(db.query("SELECT count(*) FROM samples WHERE target='a'")?, 0, 0)? == 500
+        assert integer(db.query("SELECT count(*) FROM check_events WHERE target='a'")?, 0, 0)? == 200
+        assert integer(db.query("SELECT count(*) FROM sample_hours")?, 0, 0)? == 2
+        let _ = db.exec("COMMIT")?
+        let stats = check_stats("/legacy", "a", 40000002)?
+        assert stats.windows[1].passes == 512 && (stats.windows[1].latency_avg_ms ?? 0.0) == 9.0
+        assert stats.events.len() == 50 && stats.events[0].message == "old"
+    }
+}

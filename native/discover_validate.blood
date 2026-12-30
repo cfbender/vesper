@@ -1,0 +1,86 @@
+namespace native
+
+// Discovery may leave an empty machine or a service with only dependencies.
+// Unlike the scheduler, it must validate these without requiring a live check.
+priv fn discovery_validate(files: Map<str, str>) fails { InvalidConfig } {
+    let source = discovery_yaml(discovery_merge(files)?)?
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    let d = yaml.parse_with(source, options) ?? fail InvalidConfig {}
+    let root = d.root_id() ?? fail InvalidConfig {}
+    fields(d, root, ["network", "defaults", "machines", "notifications", "telegram"])?
+    let _ = parse_notifications(d, root) ?? fail InvalidConfig {}
+    let defaults = Policy {}
+    if d.get(root, "defaults") is .Some(node) { defaults = policy(d, node, defaults)? }
+    if d.get(root, "network") is .Some(node) {
+        let _ = number(d, node, "max_concurrent", 16, 256)?
+        let _ = number(d, node, "max_response_bytes", 1048576, 67108864)?
+        if d.get(node, "private_ca_file") is .Some(ca) && !valid_secret_name(scalar(d, ca)?, true) { fail InvalidConfig {} }
+        if d.get(node, "allowed_cidrs") is .Some(list) {
+            if !(d.kind(list) is .Seq) { fail InvalidConfig {} }
+            for i in 0..d.child_count(list) {
+                let entry = scalar(d, d.at(list, i) ?? fail InvalidConfig {})?
+                let parts = std.text.split_once(entry, "/") ?? fail InvalidConfig {}
+                let ip = http.parse_ip(parts.before) ?? fail InvalidConfig {}
+                let width = if ip is .V4 { 32u64 } else { 128u64 }
+                if (std.num.parse_u64(parts.after) ?? fail InvalidConfig {}) > width { fail InvalidConfig {} }
+            }
+        }
+    }
+    if d.get(root, "machines").is_none() { return }
+    let graph = Map.new<str, Vec<str>>()
+    for (mid, machine) in entries(d, root, "machines")? {
+        let _ = metadata(d, machine, "name")?
+        let _ = metadata(d, machine, "description")?
+        let _ = metadata(d, machine, "site")?
+        if d.get(machine, "host_service") is .Some(host) {
+            let _ = field(d, field(d, machine, "services")?, scalar(d, host)?)?
+        }
+        if d.get(machine, "services").is_none() { continue }
+        for (sid, service) in entries(d, machine, "services")? {
+            graph.insert("$mid/$sid", dependencies(d, service)?)
+            identifier(optional_text(d, service, "icon", "server")?, true)?
+            let _ = metadata(d, service, "name")?
+            let _ = metadata(d, service, "description")?
+            if d.get(service, "checks").is_none() { continue }
+            for (_, check) in entries(d, service, "checks")? {
+                let kind = optional_text(d, check, "kind", "http")?
+                let _ = metadata(d, check, "name")?
+                let _ = policy(d, check, defaults)?
+                let tcp = d.get(check, "host").is_some() || d.get(check, "port").is_some()
+                let web = d.get(check, "url").is_some() || d.get(check, "headers").is_some() || d.get(check, "body_contains").is_some() || boolean(d, check, "follow_redirects", false)?
+                if (tcp && kind != "tcp") || (web && kind != "http") || (d.get(check, "token").is_some() && kind != "push") { fail InvalidConfig {} }
+                if kind == "http" {
+                    let url = scalar(d, field(d, check, "url")?)?
+                    let parsed = http.parse_url(url) ?? fail InvalidConfig {}
+                    if !valid_probe_host(bare_host(parsed.host)) || number(d, check, "expected_status", 200, 599)? < 100 { fail InvalidConfig {} }
+                    if d.get(check, "body_contains") is .Some(body) {
+                        let text = scalar(d, body)?
+                        if text.is_empty() || text.len() > 1024 { fail InvalidConfig {} }
+                    }
+                    let _ = probe_headers(d, check)?
+                } else if kind == "tcp" {
+                    let host = scalar(d, field(d, check, "host")?)?
+                    if !valid_probe_host(std.text.ascii_lower_str(host)) || number(d, check, "port", 0, 65535)? == 0 { fail InvalidConfig {} }
+                } else if kind == "push" {
+                    let _ = push_settings(d, check)?
+                } else { fail InvalidConfig {} }
+            }
+        }
+    }
+    // Remove resolved nodes until only missing dependencies or cycles remain.
+    let resolved = Set.new<str>()
+    while !graph.is_empty() {
+        let count = graph.len()
+        for id in graph.keys() {
+            let ready = true
+            let deps = graph.get(id) ?? fail InvalidConfig {}
+            for dep in deps { if !resolved.contains(dep) { ready = false; break } }
+            if ready {
+                let _ = graph.remove(id)
+                let _ = resolved.insert(id.clone())
+            }
+        }
+        if count == graph.len() { fail InvalidConfig {} }
+    }
+}

@@ -1,0 +1,90 @@
+namespace native
+
+priv struct Report { key: str, at: str, pages: Vec<Vec<str>>, channels: Vec<WebChannel> }
+
+priv fn stats_line(period: str, passes: i64, failures: i64, min_ms: Option<i64>, avg: Option<f64>, max_ms: Option<i64>) -> str {
+    let latency = "No latency samples"
+    if min_ms is .Some(lo) && avg is .Some(mean) && max_ms is .Some(hi) {
+        latency = "$lo / ${(mean + 0.5).to_i64()} / $hi ms"
+    }
+    "$period    ${percent(passes, passes + failures)}    $passes passed    $failures failed    $latency"
+}
+
+priv fn load_report(base: str, key: str) -> Option<Report> needs { http.Client } {
+    let response = http.Client.execute(http.ClientRequest.get("$base/api/checks/$key/stats")) ?? return .None
+    if response.status != 200 { return .None }
+    let stats = response.json<CheckStats>() ?? return .None
+    let snapshot = http.Client.execute(http.ClientRequest.get("$base/api/snapshot")) ?? return .None
+    if snapshot.status != 200 { return .None }
+    let fleet = snapshot.json<WebSnapshot>() ?? return .None
+    let pages: Vec<Vec<str>> = [[], [], [], [], []]
+    for w in stats.windows {
+        let period = if w.seconds < 86400 { "${w.seconds / 3600}h" } else { "${w.seconds / 86400}d" }
+        pages[0].push(stats_line(period, w.passes, w.failures, w.latency_min_ms, w.latency_avg_ms, w.latency_max_ms))
+    }
+    for i in 0..stats.hours.len() {
+        let h = stats.hours[stats.hours.len() - 1 - i]
+        pages[1].push(stats_line(h.hour, h.passes, h.failures, h.latency_min_ms, h.latency_avg_ms, h.latency_max_ms))
+    }
+    for e in stats.events { pages[2].push("${e.at}    ${e.health}    ${e.message}") }
+    for incident in fleet.incidents {
+        if !key.starts_with("${incident.service_id}/") { continue }
+        let state = if incident.resolved_at.is_some() { "Resolved" } else if incident.acknowledged_at.is_some() { "Acknowledged" } else { "Open" }
+        pages[3].push("#${incident.id}    ${incident.opened_at}    $state    ${incident.notification_state}")
+        if incident.correlated_with is .Some(parent) { pages[3].push("#${incident.id}    Related to $parent") }
+        for e in incident.events { pages[3].push("#${incident.id}    ${e.at}    ${e.message}") }
+    }
+    for c in fleet.notifications { pages[4].push("${c.id}    ${c.kind_name}    ${c.status}") }
+    .Some(Report { key: key.clone(), at: move fleet.generated_at, pages: move pages, channels: move fleet.notifications })
+}
+
+priv fn send_test(base: str, id: str) -> str needs { http.Client } {
+    let csrf = http.Client.execute(http.ClientRequest.get("$base/api/csrf")) ?? return "Daemon unavailable"
+    let auth = csrf.json<Csrf>() ?? return "Could not authorize request"
+    let request = http.ClientRequest.post("$base/api/notifications/$id/test").with_json_body("{}")
+    request.headers.set("Origin", base) ?? return "Invalid origin"
+    request.headers.set("X-Vesper-CSRF", auth.token) ?? return "Invalid token"
+    request.timeout.total_ms = 30000
+    let response = http.Client.execute(request) ?? return "No confirmation from daemon"
+    if response.status == 200 { return "Test notification accepted by $id" }
+    (response.json<EditorError>() ?? EditorError { error: "Test request failed" }).error.clone()
+}
+
+priv fn draw_report(mut v: ui.View<Msg>, app: Dashboard, report: Report, action: ui.StyleId, hint: ui.StyleId, accent: ui.StyleId) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Back)
+    let titles: Vec<str> = ["Uptime", "Hourly", "Changes", "Incidents", "Channels"]
+    let rows = report.pages[app.tab]
+    let end = std.num.min<u64>(app.offset + 8, rows.len())
+    v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.text("name", if app.tab == 4 { "Fleet notifications" } else { report.key.clone() }, accent)
+        v.spacer("gap", .Fill, .Hug)
+        v.text("at", if app.offline { "Offline" } else { report.at.clone() }, hint)
+        v.button_box("close", "Back", .fixed(90.0), .fixed(38.0), action, Msg.Back)
+    }
+    v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..titles.len() {
+            v.button_box("tab$i", if i == app.tab { "●  ${titles[i]}" } else { titles[i].clone() }, .Fill, .fixed(40.0), action, Msg.Browse(i, 0))
+        }
+    }
+    if app.tab < 2 { v.text("legend", "Uptime and sample counts    /    Successful latency: minimum, average, maximum", hint) }
+    let surface = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.from_rgb(0x32232e, 1.0)), pad: ui.Insets.all(7.0) })
+    if rows.is_empty() { v.text("empty", if app.tab == 4 { "No notification channels configured" } else { "No records yet" }, hint) }
+    for i in app.offset..end {
+        v.row("row$i", ui.Box { h: .fixed(40.0), style: surface, align: .Center }) { mut v =>
+            v.text("line", rows[i], v.style(label(13.0, ui.FACE_MONO, 0xfff2e9)))
+            if app.tab == 4 && !app.offline && !app.loading {
+                let id = report.channels[i].id
+                v.spacer("gap", .Fill, .Hug)
+                v.button_box("test", if app.confirm_channel == id { "Confirm" } else { "Send test" }, .fixed(105.0), .fixed(28.0), action, Msg.SendTest(id.clone()))
+            }
+        }
+    }
+    v.spacer("gap", .Fill, .Fill)
+    v.row("foot", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if !app.notice.is_empty() { v.text("notice", app.notice, accent) }
+        v.spacer("gap", .Fill, .Hug)
+        if app.offset > 0 { v.button_box("prev", "Previous", .fixed(90.0), .fixed(36.0), action, Msg.Browse(app.tab, app.offset - 8)) }
+        if !rows.is_empty() { v.text("count", "${app.offset + 1}–$end of ${rows.len()}", hint) }
+        if end < rows.len() { v.button_box("next", "Next", .fixed(90.0), .fixed(36.0), action, Msg.Browse(app.tab, end)) }
+    }
+}

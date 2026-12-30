@@ -1,0 +1,134 @@
+namespace native
+
+priv struct CheckForm { id: str, kind: str, fields: Map<str, str> }
+priv enum FormAction { Open, Select(u64), Add, Remove, Kind(str), Policy, Value(str, str), Apply }
+
+priv fn form_fields(kind: str, policy: bool) -> Vec<str> {
+    if policy { return ["interval_seconds", "timeout_seconds", "failure_threshold", "recovery_threshold", "stale_after_seconds"] }
+    match kind {
+        "push" => ["id", "name", "token", "expected_interval_seconds", "grace_seconds"]
+        "tcp" => ["id", "name", "host", "port"]
+        _ => ["id", "name", "url", "expected_status", "body_contains", "headers"]
+    }
+}
+
+priv fn check_forms(text: str) -> Vec<CheckForm> fails { InvalidConfig } {
+    let d = editor_doc(text)?
+    let root = d.root_id() ?? fail InvalidConfig {}
+    let _ = editor_value(d, root, "checks", true, true)?
+    let forms: Vec<CheckForm> = []
+    for i in 0..d.pair_count(root) {
+        let id = editor_key(d, root, i)?
+        let node = field(d, root, id)?
+        let values = Map.new<str, str>()
+        for j in 0..d.pair_count(node) {
+            let key = editor_key(d, node, j)?
+            let item = field(d, node, key)?
+            if d.is_null(item) || key == "kind" { continue }
+            let value = if d.kind(item) is .Map { editor_render(d, item, "", "")? } else { scalar(d, item)? }
+            values.insert(key.clone(), move value)
+        }
+        forms.push(CheckForm { id, kind: optional_text(d, node, "kind", "http")?, fields: move values })
+    }
+    if forms.is_empty() { forms.push(CheckForm { id: "", kind: "http", fields: Map.new<str, str>() }) }
+    move forms
+}
+
+priv fn form_json(forms: Vec<CheckForm>) -> str fails { InvalidConfig } {
+    let entries: Vec<str> = []
+    for f in forms {
+        identifier(f.id, false)?
+        let pairs: Vec<str> = ["\"kind\":${std.json.encode(f.kind)}"]
+        let keys = form_fields(f.kind, false)
+        keys.push("enabled")
+        if f.kind == "http" { keys.push("follow_redirects") }
+        if f.kind != "push" { for key in form_fields(f.kind, true) { keys.push(key.clone()) } }
+        for key in keys {
+            let value = f.fields.get(key) ?? ""
+            if value.is_empty() { continue }
+            let raw = key == "headers" || key == "token" || key == "enabled" || key == "follow_redirects" || key == "port" || key == "expected_status" || key.ends_with("_seconds") || key.ends_with("_threshold")
+            let json = if raw { std.json.format_pretty(value) ?? fail InvalidConfig {} } else { std.json.encode(value) }
+            pairs.push("${std.json.encode(key)}:$json")
+        }
+        entries.push("${std.json.encode(f.id)}:{${std.text.join(pairs, ",")}}")
+    }
+    let doc = editor_doc("{${std.text.join(entries, ",")}}")?
+    editor_value(doc, doc.root_id() ?? fail InvalidConfig {}, "checks", true, true)?
+}
+
+priv fn edit_checks(mut p: Preferences, action: FormAction) {
+    p.note = ""; p.confirm = false
+    match action {
+        .Open => {
+            p.forms = check_forms(p.checks) ?? { p.note = "Fix the checks JSON before opening the form."; return }
+            p.current = 0; p.policy = false
+        }
+        .Select(i) => { p.current = i; p.policy = false }
+        .Add => {
+            p.current = p.forms.len(); p.policy = false
+            p.forms.push(CheckForm { id: "", kind: "http", fields: Map.new<str, str>() })
+        }
+        .Remove => {
+            if p.forms.len() <= 1 { return }
+            let kept: Vec<CheckForm> = []
+            for i in 0..p.forms.len() { if i != p.current { kept.push(p.forms[i].clone()) } }
+            p.forms = move kept; p.current = 0; p.policy = false
+        }
+        .Kind(kind) => { p.forms[p.current].kind = kind.clone(); p.policy = false }
+        .Policy => p.policy = !p.policy
+        .Value(key, value) => {
+            if key == "id" { p.forms[p.current].id = value.clone() }
+            else { p.forms[p.current].fields.insert(key.clone(), value.clone()) }
+        }
+        .Apply => {
+            p.checks = form_json(p.forms) ?? { p.note = "Check IDs must be unique. Check numeric fields and secret references."; return }
+            p.forms = []; p.dirty = true
+        }
+    }
+}
+
+priv fn draw_checks(mut v: ui.View<Msg>, p: Preferences, action: ui.StyleId, input: ui.StyleId, hint: ui.StyleId, accent: ui.StyleId) {
+    let f = p.forms[p.current]
+    let n = p.forms.len()
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", "Check ${p.current + 1} of $n", accent)
+        if n > 1 {
+            v.button("prev", "‹", Msg.Form(.Select((p.current + n - 1) % n)))
+            v.button("next", "›", Msg.Form(.Select((p.current + 1) % n)))
+        }
+        v.spacer("gap", .Fill, .Hug)
+        if n > 1 { v.button_box("remove", "Remove", .fixed(88.0), .fixed(36.0), action, Msg.Form(.Remove)) }
+        if n < 32 { v.button_box("add", "Add check", .fixed(106.0), .fixed(36.0), action, Msg.Form(.Add)) }
+        v.button_box("cancel", "Cancel", .fixed(85.0), .fixed(36.0), action, Msg.Cancel)
+        v.button_box("apply", "Apply", .fixed(85.0), .fixed(36.0), action, Msg.Form(.Apply))
+    }
+    v.row("kinds", ui.Box { gap: 8.0 }) { mut v =>
+        for kind in ["http", "tcp", "push"] {
+            let name = match kind { "http" => "HTTP", "tcp" => "TCP", _ => "Push" }
+            v.button_box(kind, if kind == f.kind { "●  $name" } else { name.clone() }, .Fill, .fixed(36.0), action, Msg.Form(.Kind(kind.clone())))
+        }
+        if f.kind != "push" { v.button_box("policy", if p.policy { "Target" } else { "Timing" }, .Fill, .fixed(36.0), action, Msg.Form(.Policy)) }
+        for key in ["enabled", "follow_redirects"] {
+            if key == "follow_redirects" && f.kind != "http" { continue }
+            let on = (f.fields.get(key) ?? if key == "enabled" { "true" } else { "false" }) == "true"
+            let name = if key == "enabled" { if on { "Enabled" } else { "Disabled" } } else if on { "Redirects on" } else { "Redirects off" }
+            v.button_box(key, name, if key == "follow_redirects" { .fixed(138.0) } else { .Fill }, .fixed(36.0), action, Msg.Form(.Value(key.clone(), if on { "false" } else { "true" })))
+        }
+    }
+    for key in form_fields(f.kind, p.policy) {
+        let title = match key {
+            "id" => "Check ID", "name" => "Display name", "url" => "URL", "headers" => "Headers · JSON object of secret references",
+            "token" => "Token reference · {\"env\":\"TOKEN\"} or {\"file\":\"filename\"}", "body_contains" => "Required response text",
+            "expected_status" => "Expected status (default 200)", "host" => "Host", "port" => "Port", "expected_interval_seconds" => "Expected heartbeat interval (seconds)",
+            "grace_seconds" => "Grace period (seconds)", "interval_seconds" => "Interval (seconds)", "timeout_seconds" => "Timeout (seconds)",
+            "failure_threshold" => "Failures to open", "recovery_threshold" => "Passes to recover", _ => "Stale after (seconds)"
+        }
+        let value = if key == "id" { f.id.clone() } else { f.fields.get(key) ?? "" }
+        let field_key = key.clone()
+        v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+            v.text("title", title, hint)
+            v.field("value", title, value, ui.FieldSpec { style: input, h: .fixed(36.0) }, |move val| Msg.Form(.Value(field_key.clone(), move val)))
+        }
+    }
+    v.text("note", if !p.note.is_empty() { p.note.clone() } else if p.policy { "Leave a field blank to inherit its configured default." } else { "Apply updates the draft. Test checks before saving the service." }, hint)
+}

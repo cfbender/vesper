@@ -1,0 +1,39 @@
+namespace native
+
+priv fn provider_request(s: Map<str, str>, m: NotificationMessage, kind: str) -> Option<http.ClientRequest> needs { OpenSSL } {
+    if kind.is_empty() { return .None }
+    let first = kind.byte(0)
+    if kind == "360messenger" { return providers_gn(s, m, kind) }
+    if first <= 102 { return providers_af(s, m, kind) }
+    if first <= 110 { return providers_gn(s, m, kind) }
+    if first <= 114 { return providers_or(s, m, kind) }
+    providers_sz(s, m, kind)
+}
+
+priv fn provider_text(m: NotificationMessage) -> str { "${m.title}\n${m.line}\n${m.link}" }
+
+priv fn provider_join(base: str, path: str) -> str {
+    let end = base.len()
+    let start = 0u64
+    while end > 0 && base.byte(end - 1) == 47 { end -= 1 }
+    while start < path.len() && path.byte(start) == 47 { start += 1 }
+    "${base[0..end]}/${path[start..path.len()]}"
+}
+
+priv fn provider_basic(user: str, password: str) -> str {
+    let credentials = std.bytes.of_str("$user:$password")
+    "Basic ${std.enc.base64_str(credentials.view_of(), .Standard)}"
+}
+
+priv fn provider_json(url: str, data: str) -> http.ClientRequest {
+    let request = http.ClientRequest.post(url)
+    request.body = .Json { data: data.clone() }
+    move request
+}
+
+priv fn provider_form(url: str, data: str) -> http.ClientRequest {
+    let request = http.ClientRequest.post(url)
+    request.headers.append("Content-Type", "application/x-www-form-urlencoded") ?? ()
+    request.body = .Text { data: data.clone() }
+    move request
+}

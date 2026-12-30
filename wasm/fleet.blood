@@ -1,0 +1,125 @@
+namespace dashboard
+
+priv fn icon(s: Service, size: i64) -> str {
+    local_icon(s.icon, size)
+}
+
+priv fn local_icon(id: str, size: i64) -> str {
+    "<svg class='service-icon generic' data-icon='${esc(id)}' width='$size' height='$size' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><rect x='3' y='3' width='18' height='7' rx='2'/><rect x='3' y='14' width='18' height='7' rx='2'/><path d='M7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5'/></svg>"
+}
+
+priv fn flags(s: Service, now: i64) -> str {
+    let parts: Vec<str> = []
+    if s.paused { parts.push("Paused") }
+    if s.maintenance { parts.push("Maintenance") }
+    if s.silenced_until > now { parts.push("Silenced") }
+    std.text.join(parts, " · ")
+}
+
+priv fn plural(n: i64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn machine(m: Machine, v: View, detail: bool) -> str {
+    let rows = ""
+    let latest: i64 = 0
+    let checks: i64 = 0
+    let failing: i64 = 0
+    let name = if m.name == "" { esc(m.id) } else { esc(m.name) }
+    for s in m.services {
+        let last: i64 = 0
+        let kinds: Vec<str> = []
+        for c in s.checks {
+            checks += 1
+            if c.health == "down" || c.health == "suspect" { failing += 1 }
+            if c.last_checked > last { last = c.last_checked }
+            let kind = match c.kind { "http" => "HTTP", "tcp" => "TCP", _ => "Push" }
+            if !kinds.contains(kind) { kinds.push(kind.clone()) }
+        }
+        if last > latest { latest = last }
+        let color = tone(s.health, v.live)
+        let state = flags(s, v.now)
+        let path = "#/services/${esc(s.id)}"
+        if detail {
+            let count = plural(s.checks.len().to_i64(), "check")
+            let types = std.text.join(kinds, ", ")
+            rows.push("<a href='$path' class='rowlink'><span class='row-icon'>${icon(s, 28)}</span><span class='row-main'><strong>${esc(s.name)}</strong><small>$count · $types $state · ${ago(last, v.now)}</small></span>${badge(s.health, v.live)}</a>")
+        } else {
+            let flag = if state == "" { "" } else { "<span class='tile-flag'>$state</span>" }
+            let suffix = if state == "" { "" } else { ", $state" }
+            rows.push("<a class='service-tile $color' href='$path' aria-label='${esc(s.name)}, ${label(s.health, v.live)}$suffix, on $name'>${icon(s, 28)}<span class='service-label'><span class='service-name'>${esc(s.name)}</span>$flag</span><span class='tile-dot'>${dot(color, 12)}</span></a>")
+        }
+    }
+    if rows == "" { rows.push("<p class='note'>No services yet.</p>") }
+    let id = esc(m.id)
+    let health = badge(m.health, v.live)
+    if detail {
+        let html = "<nav class='crumbs' aria-label='Breadcrumb'><ol><li><a href='#/'>Overview</a></li><li><span aria-current='page'>$name</span></li></ol></nav><div class='heading'><div class='heading-main'><div><h1 tabindex='-1'>$name</h1><p class='sub'>${esc(m.site)} ${esc(m.description)}</p></div></div><div class='heading-aside'>$health</div></div>"
+        html.push("<dl class='factgrid'><div><dt>Machine ID</dt><dd><code>$id</code></dd></div><div><dt>Services</dt><dd>${m.services.len()}</dd></div><div><dt>Freshest result</dt><dd>${clock(latest)} · ${ago(latest, v.now)}</dd></div><div><dt>Health meaning</dt><dd>Derived from configured checks, not hardware metrics.</dd></div></dl>")
+        for i in v.incidents {
+            if i.resolved_at == 0 && i.service_id.starts_with("${m.id}/") { html.push("<p><a href='#/incidents/${i.id}'>Open incident #${i.id} · ${esc(i.service_name)}</a></p>") }
+        }
+        let add = if v.config_writable { "<a class='btn small' href='#/services/new?machine=$id'>Add service here</a>" } else { "" }
+        html.push("<section><div class='sectionline'><h2>Services</h2>$add</div><div class='list'>$rows</div></section>")
+        return move html
+    }
+    let services = plural(m.services.len().to_i64(), "service")
+    let total = plural(checks, "check")
+    let problems = if v.live && failing > 0 { " · $failing failing" } else { "" }
+    let time = if v.live { "checked ${ago(latest, v.now)}" } else { "last seen ${clock(latest)}" }
+    "<section class='host card' aria-labelledby='machine-$id'><div class='host-summary'><a class='host-link' href='#/machines/$id'><span class='host-head'><h3 id='machine-$id'>$name</h3>$health</span></a><p class='foot'>$services · $total$problems · $time</p></div><div class='service-grid'>$rows</div></section>"
+}
+
+priv fn fleet(v: View) -> str {
+    if v.route == "/" {
+        if v.machines.is_empty() { return "<section class='card setup'><h2>Bring your homelab into view</h2><p>No machines are configured yet. Add a service in your YAML configuration with at least one HTTP, TCP or push check.</p><a class='btn' href='#/settings'>Settings &amp; notifications</a></section>" }
+        let html = "<h1 class='sr' tabindex='-1'>Overview</h1><div class='hosts'>"
+        for m in v.machines { html.push(machine(m, v, false)) }
+        html.push("</div>")
+        return move html
+    }
+    for m in v.machines {
+        if v.route == "/machines/${m.id}" { return machine(m, v, true) }
+        for s in m.services { if v.route == "/services/${s.id}" { return service(m, s, v) } }
+    }
+    "<h1>Page not found</h1><a href='#/'>Back to overview</a>"
+}
+
+priv fn service(m: Machine, s: Service, v: View) -> str {
+    let id = esc(s.id)
+    let name = esc(s.name)
+    let sub = if s.description == "" { "${esc(m.name)} · ${s.checks.len()} checks" } else { esc(s.description) }
+    let html = "<nav class='crumbs' aria-label='Breadcrumb'><ol><li><a href='#/'>Overview</a></li><li><a href='#/machines/${esc(m.id)}'>${esc(m.name)}</a></li><li><span aria-current='page'>$name</span></li></ol></nav>"
+    html.push("<div class='heading'><div class='heading-main'>${icon(s, 44)}<div><h1 tabindex='-1'>$name</h1><p class='sub'>$sub</p></div></div><div class='heading-aside'>${badge(s.health, v.live)}</div></div>")
+    if s.paused { html.push("<div class='notice neutral'>Paused. Checks are not running.</div>") }
+    let history = ""
+    for i in v.incidents {
+        if i.service_id != s.id { continue }
+        if i.resolved_at == 0 {
+            let color = if !v.live { "stale" } else if i.acknowledged_at > 0 { "warn" } else { "bad" }
+            let ack = if i.acknowledged_at > 0 { "acknowledged" } else { "not acknowledged" }
+            html.push("<div class='notice $color'><p class='notice-title'>${dot(color, 10)} Incident #${i.id} is open</p><div class='notice-body'><p>Since ${clock(i.opened_at)} (${ago(i.opened_at, v.now)}) · $ack · ${esc(i.notification_state)}. <a href='#/incidents/${i.id}'>Open incident</a></p></div></div>")
+        }
+        let end = if i.resolved_at == 0 { " · open" } else { " – ${clock(i.resolved_at)} (${duration((i.resolved_at - i.opened_at) / 1000)})" }
+        history.push("<li><a href='#/incidents/${i.id}'>#${i.id} · ${clock(i.opened_at)}$end</a></li>")
+    }
+    let silenced = s.silenced_until > v.now
+    let alerts = if silenced { "Silenced until ${clock(s.silenced_until)}" } else if s.maintenance { "Suppressed: maintenance window active" } else { "Active" }
+    let status = if v.live { "Live" } else { "Disconnected" }
+    html.push("<dl class='factgrid'><div><dt>Service ID</dt><dd><code>$id</code></dd></div><div><dt>Source file</dt><dd><code>${esc(s.source)}</code></dd></div><div><dt>Notifications</dt><dd>$alerts</dd></div><div><dt>Snapshot</dt><dd>$status · generated ${clock(v.generated_at)}</dd></div></dl>")
+    let active = false
+    for c in s.checks { if c.kind != "push" { active = true } }
+    let disabled = if v.busy || !v.live { "disabled" } else { "" }
+    let blocked = if !active || s.paused { "disabled" } else { disabled.clone() }
+    html.push("<div class='actions'><button class='btn primary' data-action='recheck' $blocked>Recheck now</button>")
+    if v.config_writable { html.push("<a class='btn' href='#/services/$id/edit'>Edit service</a>") }
+    if silenced { html.push("<button class='btn' data-action='resume' $disabled>Resume notifications</button>") } else {
+        html.push("<span class='btn-group'><select aria-label='Silence duration' id='duration'><option value='3600'>1 hour</option><option value='14400'>4 hours</option><option value='86400'>24 hours</option><option value='604800'>7 days</option></select><button class='btn' data-action='silence' $disabled>Silence</button></span>")
+    }
+    html.push("</div><section><h2>Checks</h2>")
+    if s.checks.is_empty() { html.push("<p class='note'>This service has no checks.</p>") } else if !active { html.push("<p class='note'>Push checks wait for their producer; Vesper cannot re-run them.</p>") }
+    for c in s.checks { html.push(check_card(c, v)) }
+    html.push("</section>")
+    if history != "" { html.push("<section><h2>Incident history</h2><ul class='plain-list'>$history</ul></section>") }
+    move html
+}
